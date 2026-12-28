@@ -4,16 +4,101 @@ on:
   workflow_dispatch:
     inputs:
       branch:
-        description: Branch to verify
+        description: Branch to verify and update
         required: true
         default: aaa-render
+      instructions:
+        description: Fixer instructions (empty skips the fixer job)
+        required: false
+        default: ""
 
 permissions:
   contents: write
   pull-requests: write
 
 jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    if: ${{ inputs.instructions != '' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.CLOUD_PUSH_TOKEN }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Claude Code CLI
+        run: npm install --global @anthropic-ai/claude-code
+
+      - name: Run cloud fixer
+        env:
+          ANTHROPIC_BASE_URL: https://apis.opengateway.ai
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENGATEWAY_API_KEY }}
+          ANTHROPIC_MODEL: deepseek/deepseek-v4.1-flash-eco
+          ANTHROPIC_SMALL_FAST_MODEL: deepseek/deepseek-v4.1-flash-eco
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+          FIX_INSTRUCTIONS: ${{ inputs.instructions }}
+        run: |
+          set -o pipefail
+          mkdir -p cloud-artifacts
+          claude -p "$FIX_INSTRUCTIONS" --dangerously-skip-permissions --output-format text 2>&1 | tee cloud-artifacts/fixer-log.txt || true
+
+      - name: Test after fixer
+        run: |
+          set +e
+          npm test 2>&1 | tee cloud-artifacts/fixer-test.log
+          code=${PIPESTATUS[0]}
+          echo "FIXER_TEST_EXIT=$code" >> "$GITHUB_ENV"
+          exit 0
+
+      - name: Build after fixer
+        run: |
+          set +e
+          npm run build 2>&1 | tee cloud-artifacts/fixer-build.log
+          code=${PIPESTATUS[0]}
+          echo "FIXER_BUILD_EXIT=$code" >> "$GITHUB_ENV"
+          exit 0
+
+      - name: Commit and push fixer changes
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git commit -m "cloud fixer: apply review fixes (run ${GITHUB_RUN_ID})"
+            git push origin "HEAD:${{ inputs.branch }}"
+          else
+            echo "No file changes from fixer"
+          fi
+          {
+            echo "fixer-test-exit: ${FIXER_TEST_EXIT:-unknown}"
+            echo "fixer-build-exit: ${FIXER_BUILD_EXIT:-unknown}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload fixer artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-fix
+          path: cloud-artifacts
+          retention-days: 7
+          if-no-files-found: warn
+
   worker:
+    needs: [fix]
+    if: ${{ !cancelled() && needs.fix.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
@@ -26,7 +111,7 @@ jobs:
             prompt: |
               You are the cloud worker "test-build" for quiet-finch-labs/korea-street-walk.
               Work in the checked-out repository. Run `npm test` and `npm run build` from the repo root.
-              Verify: the test suite passes (26 tests), build succeeds, and docs/index.html, docs/assets, docs/data and docs/hdri exist.
+              Verify: the test suite passes (all tests), build succeeds, and docs/index.html, docs/assets, docs/data and docs/hdri exist.
               If anything fails, diagnose the exact error from logs. Do NOT edit repository files. Do NOT commit or push.
               Write a concise Korean report (under 40 lines) to cloud-artifacts/report.md with commands, results, and any failing details.
           - id: desktop-visual
@@ -58,26 +143,26 @@ jobs:
             visual: false
             prompt: |
               You are the cloud worker "review-postfx" for quiet-finch-labs/korea-street-walk.
-              Read src/postfx.js and the render wiring in src/scene.js and src/main.js. Look only for real defects: TAA reprojection/depth handling, velocity motion blur math, AO depth/normal reconstruction, SSR depth/resize handling, pass order, jitter restore, memory leaks, NaN/black-frame risks, and mobile performance hazards.
-              Do NOT edit files. Write a prioritized Korean report (max 12 findings with file:line and concrete fixes) to cloud-artifacts/report.md.
+              Read src/postfx.js and the render wiring in src/scene.js and src/main.js. Verify the previously reported P0/P1 issues were fixed and look for any remaining real defects: TAA reprojection/depth handling, velocity motion blur math, AO depth/normal reconstruction, SSR depth/target handling, pass order, jitter restore, memory leaks, NaN/black-frame risks, and mobile performance hazards.
+              Do NOT edit files. Write a prioritized Korean report (verification + remaining findings with file:line) to cloud-artifacts/report.md.
           - id: review-scene
             visual: false
             prompt: |
               You are the cloud worker "review-scene" for quiet-finch-labs/korea-street-walk.
-              Read src/scene.js, src/textures.js, src/osm.js and src/main.js. Look only for real defects: PBR material/texture misuse, building wall UV orientation/normal issues, road/sidewalk/lane geometry, shadow map follow/caching bugs, disposals, swallowed catches, data/source attribution and performance-heavy loops.
-              Do NOT edit files. Write a prioritized Korean report (max 12 findings with file:line and concrete fixes) to cloud-artifacts/report.md.
+              Read src/scene.js, src/textures.js, src/osm.js and src/main.js. Verify the previously reported winding, envMapIntensity, concave-wall, dashed-phase, HDRI cleanup and shadow-reset issues were fixed, then look for any remaining real defects.
+              Do NOT edit files. Write a prioritized Korean report to cloud-artifacts/report.md.
           - id: data-integrity
             visual: false
             prompt: |
               You are the cloud worker "data-integrity" for quiet-finch-labs/korea-street-walk.
               Run a Python/node check without editing files: all 7 bundled files in public/data and docs/data must exist and parse, each must have buildings/roads arrays and sane counts; public/hdri/sky.hdr must exist and be larger than 1MB; CREDITS.txt must exist; docs/.nojekyll must exist; package-lock.json must be present.
-              Also compare public/data and docs/data counts. Write a concise Korean report with the actual numbers/checks to cloud-artifacts/report.md. Do NOT edit files.
+              Also compare public/data and docs/data counts. Write a concise Korean report with actual numbers/checks to cloud-artifacts/report.md. Do NOT edit files.
           - id: ui-accessibility
             visual: true
             prompt: |
               You are the cloud worker "ui-accessibility" for quiet-finch-labs/korea-street-walk.
-              Review index.html, src/ui.js and src/style.css for accessibility/mobile blockers, then use the installed Python Playwright to load docs/ served by `python3 -m http.server` (pick a free port) at 390x844 mobile viewport and 1280x800 desktop, check the mobile sheet toggle, search input label, mode button aria-pressed, error/loading overlays, and console/page errors. Do NOT edit repository files.
-              Write a concise Korean report with checks and concrete findings to cloud-artifacts/report.md.
+              Review index.html, src/ui.js, src/style.css, src/controls.js and src/main.js for accessibility/mobile blockers, then use installed Python Playwright to load docs/ served by `python3 -m http.server` (pick a free port) at 390x844 mobile viewport and 1280x800 desktop, check the mobile sheet toggle, joystick not covering sheet/error retry, search input label, mode button aria-pressed, error/loading overlays, and console/page errors. Do NOT edit repository files.
+              Write a concise Korean report with checks and concrete remaining findings to cloud-artifacts/report.md.
     steps:
       - uses: actions/checkout@v4
         with:
@@ -135,7 +220,6 @@ jobs:
   finalize:
     needs: [worker]
     if: ${{ success() && inputs.branch != 'main' }}
-    continue-on-error: true
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -148,14 +232,14 @@ jobs:
 
       - name: Open pull request with worker reports
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.CLOUD_PUSH_TOKEN || github.token }}
           BRANCH: ${{ inputs.branch }}
         run: |
           set -euo pipefail
           {
             echo "# AAA 렌더링 파이프라인 업그레이드: 클라우드 병렬 작업자 리포트"
             echo
-            find reports -type f \( -name 'report.md' -o -name 'worker-log.txt' \) | sort | while read -r f; do
+            find reports -type f \( -name 'report.md' -o -name 'worker-log.txt' -o -name 'fixer-log.txt' -o -name 'fixer-test.log' -o -name 'fixer-build.log' \) | sort | while read -r f; do
               echo "## ${f}"
               echo '```'
               head -c 6000 "$f"
