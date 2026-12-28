@@ -65,6 +65,20 @@ function clamp(v, min, max) {
   return v < min ? min : v > max ? max : v;
 }
 
+function signedAreaXZ(ring) {
+  let area = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const p = ring[i];
+    const q = ring[(i + 1) % ring.length];
+    const x1 = p[0];
+    const z1 = -p[1];
+    const x2 = q[0];
+    const z2 = -q[1];
+    area += x1 * z2 - x2 * z1;
+  }
+  return area / 2;
+}
+
 function hash01(text) {
   const s = String(text);
   let h = 2166136261;
@@ -297,11 +311,11 @@ function buildRibbonGeometry(points, halfWidth, y, uScale = 0.25, vScale = 0.25,
     const v1 = (dist[i + 1] + startOffset) * vScale;
     const verts = [
       [L0, u0, v0, 0],
+      [R1, u1, v1, 2],
       [R0, u1, v0, 1],
-      [R1, u1, v1, 2],
       [L0, u0, v0, 0],
-      [R1, u1, v1, 2],
       [L1, u0, v1, 3],
+      [R1, u1, v1, 2],
     ];
     for (const [pt, u, v] of verts) {
       positions.push(pt[0], y, -pt[1]);
@@ -342,9 +356,10 @@ function buildDashedRibbon(points, width, dashLen, gapLen, y, phase = 0) {
   const half = width / 2;
   const positions = [];
   const uvs = [];
-  let along = -phase;
-  let drawing = true;
-  let remain = along < 0 ? dashLen + along : dashLen;
+  const cycle = dashLen + gapLen;
+  const p0 = ((phase % cycle) + cycle) % cycle;
+  let drawing = p0 < dashLen;
+  let remain = drawing ? dashLen - p0 : cycle - p0;
   for (let i = 0; i < pts.length - 1; i++) {
     let a = pts[i];
     const b = pts[i + 1];
@@ -366,7 +381,7 @@ function buildDashedRibbon(points, width, dashLen, gapLen, y, phase = 0) {
         const R0 = [sx - pE * half, sy - pN * half];
         const L1 = [ex + pE * half, ey + pN * half];
         const R1 = [ex - pE * half, ey - pN * half];
-        const tri = [L0, R0, R1, L0, R1, L1];
+        const tri = [L0, R1, R0, L0, L1, R1];
         for (const pt of tri) {
           positions.push(pt[0], y, -pt[1]);
           uvs.push(0, 0);
@@ -381,7 +396,6 @@ function buildDashedRibbon(points, width, dashLen, gapLen, y, phase = 0) {
         remain = drawing ? dashLen : gapLen;
       }
     }
-    along += segLen;
   }
   if (!positions.length) return null;
   const geom = new THREE.BufferGeometry();
@@ -441,7 +455,6 @@ export function createStreetScene({ canvas } = {}) {
   function material(key, create) {
     if (!materials.has(key)) {
       const mat = create();
-      mat.envMapIntensity = 1.0;
       materials.set(key, mat);
     }
     return materials.get(key);
@@ -580,8 +593,9 @@ export function createStreetScene({ canvas } = {}) {
   function getSidewalkMaterial() {
     return material('sidewalk', () =>
       pbrFromSurface(textures.surfaces.sidewalk, {
-        normalScale: 1.2,
-        envMapIntensity: 0.55,
+        color: 0xe6e0d4,
+        normalScale: 1.4,
+        envMapIntensity: 0.5,
         side: THREE.DoubleSide,
       }),
     );
@@ -700,6 +714,11 @@ export function createStreetScene({ canvas } = {}) {
   new HDRLoader().load(
     hdriUrl,
     (tex) => {
+      if (disposed) {
+        tex.dispose();
+        finishReady();
+        return;
+      }
       try {
         tex.mapping = THREE.EquirectangularReflectionMapping;
         tex.colorSpace = THREE.LinearSRGBColorSpace;
@@ -720,6 +739,10 @@ export function createStreetScene({ canvas } = {}) {
     },
     undefined,
     (err) => {
+      if (disposed) {
+        finishReady();
+        return;
+      }
       console.warn('HDRI load failed', err);
       scene.background = new THREE.Color(0xb9d0e2);
       pmrem.dispose();
@@ -793,6 +816,10 @@ export function createStreetScene({ canvas } = {}) {
       disposeObject3D(child);
     }
     ssrTargets.length = 0;
+    waterMaterial = null;
+    lastSunX = NaN;
+    lastSunZ = NaN;
+    shadowDirty = true;
     postfx.setSSRSelects([]);
   }
 
@@ -816,22 +843,17 @@ export function createStreetScene({ canvas } = {}) {
     return mesh;
   }
 
-  function pushWallQuad(entryList, key, materialObj, ax, az, bx, bz, y0, y1, u0, u1, v0, v1, cx, cz) {
+  function pushWallQuad(entryList, key, materialObj, ax, az, bx, bz, y0, y1, u0, u1, v0, v1, flipEdges) {
     // ax,az,bx,bz are world three coordinates (east, -north).
-    let ex = bx - ax;
-    let ez = bz - az;
-    const mx = (ax + bx) * 0.5 - cx;
-    const mz = (az + bz) * 0.5 - cz;
-    let nx = -ez;
-    let nz = ex;
-    if (nx * mx + nz * mz < 0) {
+    // Rings that are CCW in XZ need every edge reversed so normals point outward.
+    if (flipEdges) {
       const tx = ax; ax = bx; bx = tx;
       const tz = az; az = bz; bz = tz;
-      ex = bx - ax;
-      ez = bz - az;
-      nx = -ez;
-      nz = ex;
     }
+    const ex = bx - ax;
+    const ez = bz - az;
+    let nx = -ez;
+    let nz = ex;
     const nLen = Math.hypot(nx, nz) || 1;
     nx /= nLen;
     nz /= nLen;
@@ -881,8 +903,7 @@ export function createStreetScene({ canvas } = {}) {
     const ring = rawRing;
     const cxN = ring.reduce((s, p) => s + p[0], 0) / ring.length;
     const cyN = ring.reduce((s, p) => s + p[1], 0) / ring.length;
-    const cx = cxN;
-    const cz = -cyN;
+    const flipEdges = signedAreaXZ(ring) > 0;
     const toneIdx = Math.floor(hash * 4) % 4;
     const gamcheon = context.gamcheon && (style === 'house' || style === 'apartment');
 
@@ -936,7 +957,7 @@ export function createStreetScene({ canvas } = {}) {
           0.02, bandTop,
           0, bays,
           0, 1,
-          cx, cz,
+          flipEdges,
         );
         pushWallQuad(
           wallGroups,
@@ -946,7 +967,7 @@ export function createStreetScene({ canvas } = {}) {
           bandTop, upperTop,
           0, Math.max(1, Math.round(edgeLen / bayWidth)),
           0, upperVMax,
-          cx, cz,
+          flipEdges,
         );
       } else {
         pushWallQuad(
@@ -957,7 +978,7 @@ export function createStreetScene({ canvas } = {}) {
           Math.max(0.02, minHeight), upperTop,
           0, Math.max(1, Math.round(edgeLen / bayWidth)),
           0, upperVMax,
-          cx, cz,
+          flipEdges,
         );
       }
     }
@@ -971,7 +992,7 @@ export function createStreetScene({ canvas } = {}) {
       const ax = a[0], az = -a[1], bx = b[0], bz = -b[1];
       const edgeLen = Math.hypot(bx - ax, bz - az);
       if (edgeLen < 0.3) continue;
-      pushWallQuad(trimGroups, 'trim', trimMat, ax, az, bx, bz, upperTop, trimTop, 0, edgeLen / 2.4, 0, 0.25, cx, cz);
+      pushWallQuad(trimGroups, 'trim', trimMat, ax, az, bx, bz, upperTop, trimTop, 0, edgeLen / 2.4, 0, 0.25, flipEdges);
     }
 
     // Flat roof cap.
@@ -1158,11 +1179,11 @@ export function createStreetScene({ canvas } = {}) {
         const half = width / 2;
 
         if (PEDESTRIAN_ROADS.has(type)) {
-          const geom = buildRibbonGeometry(pts, half, 0.10, 0.3, 0.28);
+          const geom = buildRibbonGeometry(pts, half, 0.10, 0.62, 0.56);
           if (geom) sidewalkGeoms.push(geom);
         } else {
           // Sidewalk ribbon sits underneath and extends 1.5m beyond each curb.
-          const sw = buildRibbonGeometry(pts, half + 1.5, 0.065, 0.31, 0.3);
+          const sw = buildRibbonGeometry(pts, half + 1.5, 0.065, 0.58, 0.52);
           if (sw) sidewalkGeoms.push(sw);
           const matKey = ROAD_MATERIAL[type] || 'minor';
           const geom = buildRibbonGeometry(pts, half, 0.12, 0.25, 0.25);
@@ -1388,7 +1409,9 @@ export function createStreetScene({ canvas } = {}) {
     materials.clear();
     textures.dispose();
     postfx.dispose();
-    scene.remove(ground, hemisphere, sun, sun.target, sunTarget, fill);
+    scene.remove(ground, hemisphere, sun, sunTarget, fill);
+    sun.dispose?.();
+    fill.dispose?.();
     if (envRenderTarget) envRenderTarget.dispose();
     if (envTexture) envTexture.dispose();
     renderer.dispose();

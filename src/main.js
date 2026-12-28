@@ -192,10 +192,16 @@ async function boot() {
   });
 
   ui.hideWelcome?.();
+  if (new URLSearchParams(location.search).has('debug')) window.__koreaScene = sceneApi;
 
   // Kick off with the bundled Myeongdong dataset so the first view is instant and lively.
   const first = LANDMARKS.find((x) => x.id === 'myeongdong') || LANDMARKS[0];
-  try { await sceneApi.ready; } catch { /* HDRI fallback already applied */ }
+  try {
+    await Promise.race([
+      sceneApi.ready.catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  } catch { /* HDRI fallback already applied */ }
   if (!alive) return;
   loadPlace({
     kind: 'landmark',

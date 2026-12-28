@@ -77,7 +77,7 @@ function makeTexture(canvas, renderer, { srgb = false, repeat = true } = {}) {
   tex.magFilter = THREE.LinearFilter;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.generateMipmaps = true;
-  tex.anisotropy = Math.min(8, renderer?.capabilities?.getMaxAnisotropy?.() || 1);
+  tex.anisotropy = Math.min(16, renderer?.capabilities?.getMaxAnisotropy?.() || 1);
   tex.needsUpdate = true;
   return tex;
 }
@@ -596,27 +596,45 @@ function createSurface(kind) {
     }
     withStains(a, rng);
   } else if (kind === 'sidewalk') {
-    a.fillStyle = '#b6b1a6'; a.fillRect(0, 0, SIZE, SIZE);
-    h.fillStyle = '#9a9a9a'; h.fillRect(0, 0, SIZE, SIZE);
+    a.fillStyle = '#857f74'; a.fillRect(0, 0, SIZE, SIZE);
+    h.fillStyle = '#8a8a8a'; h.fillRect(0, 0, SIZE, SIZE);
     o.fillStyle = orm(0.84, 0); o.fillRect(0, 0, SIZE, SIZE);
-    // 16cm-ish paving blocks (tile covers 3.2m => blocks ~0.4m)
-    for (let row = 0; row < 8; row++) {
-      const offset = row % 2 ? 32 : 0;
-      for (let x = -32; x < SIZE; x += 64) {
-        const v = 170 + rng() * 28;
-        a.fillStyle = `rgb(${v},${v - 4},${v - 12})`;
-        a.fillRect(x + offset + 2, row * 32 + 2, 60, 28);
-        h.fillStyle = `rgb(${Math.round(130 + rng() * 50)},${Math.round(130 + rng() * 50)},${Math.round(130 + rng() * 50)})`;
-        h.fillRect(x + offset + 2, row * 32 + 2, 60, 28);
+    // Larger stone paving slabs with strong grout joints so the pattern survives grazing angles.
+    for (let row = 0; row < 4; row++) {
+      const offset = row % 2 ? 64 : 0;
+      for (let x = -128; x < SIZE + 64; x += 128) {
+        const v = 145 + rng() * 70;
+        const warm = rng() * 12;
+        a.fillStyle = `rgb(${Math.round(v + warm)},${Math.round(v - 2)},${Math.round(v - 14 - warm * 0.4)})`;
+        a.fillRect(x + offset + 3, row * 64 + 3, 122, 58);
+        h.fillStyle = `rgb(${Math.round(105 + rng() * 90)},${Math.round(105 + rng() * 90)},${Math.round(105 + rng() * 90)})`;
+        h.fillRect(x + offset + 3, row * 64 + 3, 122, 58);
+        if (rng() > 0.7) {
+          a.fillStyle = 'rgba(70,60,48,0.26)';
+          a.fillRect(x + offset + 3, row * 64 + 3, 122, 58);
+        }
         if (rng() > 0.8) {
-          a.fillStyle = 'rgba(90,80,66,0.22)';
-          a.fillRect(x + offset + 2, row * 32 + 2, 60, 28);
+          a.fillStyle = 'rgba(250,244,232,0.3)';
+          a.fillRect(x + offset + 5, row * 64 + 5, 28, 4);
         }
       }
     }
-    a.fillStyle = 'rgba(70,64,56,0.42)';
-    for (let y = 0; y < SIZE; y += 32) a.fillRect(0, y, SIZE, 2);
-    speckle(a, SIZE, SIZE, rng, 700, 0.06);
+    // Dark grout grid (drawn after slabs so joints stay crisp)
+    a.fillStyle = 'rgba(38,34,28,0.72)';
+    for (let y = 0; y < SIZE; y += 64) {
+      a.fillRect(0, y, SIZE, 4);
+      h.fillStyle = '#242424';
+      h.fillRect(0, y, SIZE, 4);
+    }
+    for (let row = 0; row < 4; row++) {
+      const offset = (row % 2 ? 64 : 0);
+      a.fillStyle = 'rgba(38,34,28,0.68)';
+      for (let x = offset; x < SIZE; x += 128) {
+        a.fillRect(x, row * 64, 4, 64);
+      }
+    }
+    speckle(a, SIZE, SIZE, rng, 1200, 0.06);
+    withStains(a, rng);
   } else if (kind === 'grass') {
     a.fillStyle = '#688654'; a.fillRect(0, 0, SIZE, SIZE);
     h.fillStyle = '#909090'; h.fillRect(0, 0, SIZE, SIZE);
