@@ -3,9 +3,8 @@
 // The scene owns the renderer, PBR materials, HDRI environment and the cinematic
 // post-processing pipeline; src/controls.js owns camera movement.
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
-import { createTextureSet } from './textures.js';
+import { createTextureSet, createLabelSignAtlas } from './textures.js';
 import { createPostPipeline } from './postfx.js';
 import { pointInPolygon } from './geo.js';
 
@@ -14,26 +13,70 @@ const MAX_TREES = 1500;
 const MIN_POLYGON_AREA = 1.5;
 const MAX_BUILDING_HEIGHT = 320;
 
-const STYLE_FLOOR_HEIGHT = {
-  office: 3.6,
-  commercial: 3.3,
-  apartment: 3.0,
-  house: 2.9,
-  hanok: 2.7,
-  church: 4.2,
-  school: 3.5,
-  industrial: 4.2,
+// Floor height / bay width ranges (meters) are sampled deterministically per building.
+const STYLE_FLOOR_RANGE = {
+  office: [3.5, 4.1],
+  commercial: [3.15, 4.05],
+  apartment: [2.9, 3.25],
+  house: [2.85, 3.4],
+  hanok: [2.75, 3.2],
+  church: [4.0, 5.0],
+  school: [3.45, 3.9],
+  industrial: [4.3, 5.2],
 };
-const STYLE_BAY_WIDTH = {
-  office: 2.6,
-  commercial: 3.4,
-  apartment: 3.0,
-  house: 2.8,
-  hanok: 2.1,
-  church: 3.2,
-  school: 4.4,
-  industrial: 4.2,
+const STYLE_BAY_RANGE = {
+  office: [2.3, 3.2],
+  commercial: [2.6, 4.3],
+  apartment: [2.8, 3.6],
+  house: [2.2, 3.4],
+  hanok: [2.0, 2.8],
+  church: [3.0, 4.0],
+  school: [3.8, 5.2],
+  industrial: [3.8, 5.2],
 };
+const KIND_DEFAULT_HEIGHTS = {
+  unknown: 9,
+  commercial: 12,
+  retail: 9,
+  office: 18,
+  house: 6,
+  apartments: 28,
+  hotel: 22,
+  school: 10,
+  hospital: 16,
+  church: 10,
+  industrial: 8,
+  roof: 4,
+};
+
+// Muted realistic facade palette (sRGB hex values, converted to linear vertex colors).
+const BODY_PALETTE = [
+  0xa96552, 0x9c5a4b, 0xb56e58, 0x8e4e3f, 0xb47a63,
+  0xc07a5a, 0xb58962, 0xc9956b,
+  0xd8c7a8, 0xe2d5bd, 0xc9b89a, 0xd6c2a0, 0xbfae94,
+  0xb9b2a5, 0xa7a29a, 0xcfd2d0, 0x99a1a6, 0x8f969b, 0xe4e2dc, 0xd9dad6,
+  0xa8b5a2, 0x9eb0b8, 0xb7c2c9, 0xc3b5a9, 0xc9a9a2, 0xd4c6b1, 0xa0aeb1,
+  0x846c58, 0x705d4d, 0x6f6a63,
+  0x7f9fa8, 0x9aa87f, 0xc2a07a, 0xb08974,
+].map((h) => new THREE.Color(h));
+const GAMCHEON_PALETTE = [
+  0x9ec4d8, 0xe7b7b9, 0xb9d6a2, 0xe9d59a, 0xc3b0d4, 0xf0dcc0, 0xa9c7c0, 0xe6a58d,
+].map((h) => new THREE.Color(h));
+const ROOF_FLAT_PALETTE = [
+  0x9a978f, 0x84837c, 0x747a72, 0x5f6e63, 0x6a747c, 0xa39482, 0x8b8275, 0x7c7f7a,
+].map((h) => new THREE.Color(h));
+const ROOF_TILE_PALETTE = [
+  0x454a4e, 0x3c3f42, 0x4f5a62, 0x5a4a42, 0x6e5146, 0x46505a,
+].map((h) => new THREE.Color(h));
+const TRIM_PALETTE = [
+  0xd8d2c6, 0xc7c0b2, 0xb7b0a2, 0xcfc8bb, 0x9fa4a6, 0xdedbd4, 0x8f8a80,
+].map((h) => new THREE.Color(h));
+const STORE_TINT_PALETTE = [
+  0xffffff, 0xf0ece4, 0xe2e0da, 0xd8cbb8, 0xccd2d5, 0xe3d3c4, 0xc3ccc6, 0xcfc0b8,
+].map((h) => new THREE.Color(h));
+const TANK_PALETTE = [0xd9a441, 0xc9cac5, 0x5b84a3, 0xe6e1d4, 0xb86b3c, 0x8a9a7c].map((h) => new THREE.Color(h));
+const AC_PALETTE = [0xe2e1dc, 0xcfd1cf, 0xb9bec2, 0xe8e4d8].map((h) => new THREE.Color(h));
+const PENTHOUSE_PALETTE = [0xb9b4a8, 0xa6a29a, 0xc7c0b2, 0x8e9194].map((h) => new THREE.Color(h));
 
 const ROAD_MATERIAL = {
   motorway: 'major',
@@ -58,11 +101,20 @@ const ROAD_MATERIAL = {
   track: 'minor',
 };
 const PEDESTRIAN_ROADS = new Set(['pedestrian', 'footway', 'path', 'steps', 'cycleway']);
+const ADMIN_LABEL_KINDS = new Set([
+  'quarter', 'neighbourhood', 'neighborhood', 'suburb', 'city', 'town', 'village', 'hamlet',
+  'locality', 'isolated_dwelling', 'road', 'street', 'residential', 'pedestrian_street', 'footway',
+]);
 
 const SUN_DIRECTION = new THREE.Vector3(0.42, 0.8, 0.34).normalize();
 
 function clamp(v, min, max) {
   return v < min ? min : v > max ? max : v;
+}
+
+function pickColor(palette, r) {
+  const i = clamp(Math.floor(r * palette.length), 0, palette.length - 1);
+  return palette[i];
 }
 
 function signedAreaXZ(ring) {
@@ -142,42 +194,77 @@ function nonIndexedWithNormals(geometry) {
   return g;
 }
 
+function colorizeGeometry(geometry, color, atlas = null) {
+  const g = geometry.index ? geometry.toNonIndexed() : geometry;
+  if (g !== geometry) geometry.dispose();
+  const count = g.getAttribute('position').count;
+  const col = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    col[i * 3] = color.r;
+    col[i * 3 + 1] = color.g;
+    col[i * 3 + 2] = color.b;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  if (atlas) {
+    const aa = new Float32Array(count * 4);
+    for (let i = 0; i < count; i++) {
+      aa[i * 4] = atlas[0];
+      aa[i * 4 + 1] = atlas[1];
+      aa[i * 4 + 2] = atlas[2];
+      aa[i * 4 + 3] = atlas[3];
+    }
+    g.setAttribute('aAtlas', new THREE.BufferAttribute(aa, 4));
+  } else if (g.getAttribute('aAtlas')) {
+    g.deleteAttribute('aAtlas');
+  }
+  return g;
+}
+
+const ATTR_SIZES = { position: 3, normal: 3, uv: 2, color: 3, aAtlas: 4 };
 function mergeGeometryList(geometries) {
   if (!geometries.length) return null;
-  let merged = null;
-  try {
-    merged = mergeGeometries(geometries, false);
-  } catch {
-    merged = null;
+  const list = [];
+  let total = 0;
+  for (const g of geometries) {
+    if (!g) continue;
+    const ng = g.index ? g.toNonIndexed() : g;
+    if (ng !== g) g.dispose();
+    list.push(ng);
+    total += ng.getAttribute('position').count;
   }
-  if (!merged) {
-    // Manual concat fallback for position/normal/uv only.
-    let total = 0;
-    let nTotal = 0;
-    for (const g of geometries) {
-      total += g.getAttribute('position').count;
-      nTotal += g.getAttribute('normal') ? 1 : 0;
-    }
-    const pos = new Float32Array(total * 3);
-    const nor = new Float32Array(total * 3);
-    const uv = new Float32Array(total * 2);
+  if (!list.length || total === 0) {
+    for (const g of list) g.dispose();
+    return null;
+  }
+  const first = list[0];
+  const attrNames = ['position', 'normal', 'uv', 'color', 'aAtlas'].filter((n) => first.getAttribute(n));
+  const merged = new THREE.BufferGeometry();
+  for (const name of attrNames) {
+    const size = ATTR_SIZES[name];
+    const arr = new Float32Array(total * size);
+    const defaults = name === 'color' ? [1, 1, 1] : name === 'aAtlas' ? [0, 0, 1, 1] : name === 'normal' ? [0, 1, 0] : [0, 0];
     let offset = 0;
-    for (const g of geometries) {
-      const p = g.getAttribute('position');
-      const n = g.getAttribute('normal');
-      const u = g.getAttribute('uv');
-      pos.set(p.array, offset * 3);
-      if (n) nor.set(n.array, offset * 3);
-      if (u) uv.set(u.array, offset * 2);
-      offset += p.count;
+    for (const g of list) {
+      const count = g.getAttribute('position').count;
+      const src = g.getAttribute(name);
+      if (src && src.array.length === count * size) {
+        arr.set(src.array, offset * size);
+      } else if (src) {
+        for (let i = 0; i < count; i++) {
+          for (let k = 0; k < size; k++) {
+            arr[(offset + i) * size + k] = src.array[i * src.itemSize + k] ?? defaults[k];
+          }
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          for (let k = 0; k < size; k++) arr[(offset + i) * size + k] = defaults[k];
+        }
+      }
+      offset += count;
     }
-    merged = new THREE.BufferGeometry();
-    merged.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    merged.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
-    merged.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-    if (nTotal !== geometries.length) merged.computeVertexNormals();
+    merged.setAttribute(name, new THREE.BufferAttribute(arr, size));
   }
-  for (const g of geometries) g.dispose();
+  for (const g of list) g.dispose();
   return merged;
 }
 
@@ -189,77 +276,228 @@ function detectRegion(world) {
     const lo = Number(c.lon);
     return Number.isFinite(la) && Number.isFinite(lo) && Math.abs(la - lat) < deg && Math.abs(lo - lon) < deg;
   };
+  const hongdae = /홍대/.test(name) || near(37.5563, 126.9236, 0.04);
+  const myeongdong = /명동/.test(name) || near(37.5636, 126.985, 0.03);
   return {
     hanok: /전주|한옥|hanok/i.test(name) || near(35.8159, 127.153),
     gamcheon: /감천/.test(name) || near(35.0975, 129.0105),
+    hongdae,
+    myeongdong,
   };
 }
 
-function classifyBuilding(building, ring, context, hash) {
+function pickFloors(r, weights) {
+  let acc = 0;
+  for (let i = 0; i < weights.length; i++) {
+    acc += weights[i];
+    if (r <= acc) return i + 1;
+  }
+  return weights.length;
+}
+
+function classifyBuilding(building, ring, context, hash, cx, cy) {
   const rawKind = String(building?.kind || 'unknown').toLowerCase();
+  const key = `${building?.id ?? ''}:${building?.kind ?? ''}`;
+  const r = (salt) => hash01(`${key}:${salt}`);
   let kind = rawKind;
   let height = Number(building?.height);
   const hasHeight = Number.isFinite(height) && height > 0;
-  if (!hasHeight) height = 9;
+  const kindDefault = KIND_DEFAULT_HEIGHTS[kind] ?? -1;
+  const defaultish = !hasHeight || (kindDefault > 0 && Math.abs(height - kindDefault) < 0.05);
   const area = ringArea(ring);
-  const defaultish = !hasHeight || Math.abs(height - 9) < 0.05;
+  const major = context.nearMajor ? context.nearMajor(cx, cy, 16) : false;
 
   if (kind === 'unknown') {
-    if (area < 55) {
-      kind = 'house';
-      if (defaultish) height = 4.4 + hash * 2.6;
-    } else if (area < 170) {
-      kind = hash > 0.45 ? 'house' : 'commercial';
-      if (defaultish) height = 6.6 + hash * 4.2;
-    } else if (area < 420) {
-      kind = 'commercial';
-      if (defaultish) height = 9.5 + hash * 7.5;
-    } else if (area < 1000) {
-      kind = hash > 0.35 ? 'commercial' : 'office';
-      if (defaultish) height = 14 + hash * 16;
+    if (context.hongdae) {
+      if (major) {
+        const a = area;
+        const k = r('hk');
+        if (a >= 260 && k > 0.78) kind = r('hk2') > 0.35 ? 'office' : 'apartments';
+        else if (k > 0.965) kind = 'hotel';
+        else if (a < 70 && k > 0.86) kind = 'house';
+        else kind = r('hk3') > 0.28 ? 'commercial' : 'retail';
+      } else {
+        const k = r('hk');
+        if (area < 42) {
+          kind = k < 0.48 ? 'house' : k < 0.78 ? 'commercial' : k < 0.90 ? 'hanok' : k < 0.96 ? 'industrial' : 'commercial';
+        } else if (area < 120) {
+          kind = k < 0.42 ? 'house' : k < 0.74 ? 'commercial' : k < 0.83 ? 'retail' : k < 0.91 ? 'hanok' : k < 0.96 ? 'industrial' : k < 0.985 ? 'office' : 'apartments';
+        } else if (area < 280) {
+          kind = k < 0.52 ? 'commercial' : k < 0.70 ? 'house' : k < 0.83 ? 'office' : k < 0.93 ? 'apartments' : k < 0.975 ? 'retail' : 'industrial';
+        } else {
+          kind = k < 0.45 ? 'commercial' : k < 0.68 ? 'office' : k < 0.92 ? 'apartments' : 'industrial';
+        }
+      }
+    } else if (context.myeongdong) {
+      if (major) {
+        const k = r('mk');
+        if (area >= 320 && k > 0.8) kind = 'office';
+        else if (k > 0.96) kind = 'hotel';
+        else kind = r('mk2') > 0.3 ? 'commercial' : 'retail';
+      } else {
+        const k = r('mk');
+        if (area < 60) kind = k < 0.42 ? 'house' : k < 0.72 ? 'commercial' : k < 0.84 ? 'hanok' : k < 0.92 ? 'industrial' : 'retail';
+        else if (area < 220) kind = k < 0.5 ? 'commercial' : k < 0.68 ? 'house' : k < 0.82 ? 'office' : k < 0.92 ? 'apartments' : 'retail';
+        else kind = k < 0.55 ? 'commercial' : k < 0.78 ? 'office' : k < 0.95 ? 'apartments' : 'industrial';
+      }
     } else {
-      kind = hash > 0.55 ? 'apartments' : 'office';
-      if (defaultish) height = 20 + hash * 26;
+      const k = r('uk');
+      if (area < 55) {
+        kind = k < 0.48 ? 'house' : k < 0.86 ? 'commercial' : k < 0.94 ? 'hanok' : 'industrial';
+      } else if (area < 160) {
+        kind = k < 0.42 ? 'house' : k < 0.80 ? 'commercial' : k < 0.90 ? 'office' : k < 0.96 ? 'apartments' : 'industrial';
+      } else if (area < 420) {
+        kind = k < 0.60 ? 'commercial' : k < 0.76 ? 'office' : k < 0.9 ? 'apartments' : 'industrial';
+      } else if (area < 1000) {
+        kind = k < 0.45 ? 'office' : k < 0.78 ? 'apartments' : k < 0.92 ? 'commercial' : 'industrial';
+      } else {
+        kind = k < 0.5 ? 'apartments' : 'office';
+      }
     }
-  } else if (defaultish) {
-    // Data has a building type but no height tags; add plausible variety.
-    if (kind === 'commercial' || kind === 'retail') height = 9 + hash * 7;
-    else if (kind === 'house') height = 4.6 + hash * 3;
-    else if (kind === 'apartments') height = 16 + hash * 16;
-    else if (kind === 'office') height = 16 + hash * 18;
+  } else if (context.hongdae) {
+    if (kind === 'roof') kind = r('rk') < 0.6 ? 'commercial' : 'house';
+    else if (kind === 'commercial' && !major && area < 85 && r('rc') < 0.32) kind = 'house';
   }
 
   let style;
   switch (kind) {
-    case 'office':
-      style = 'office';
-      break;
-    case 'apartments':
-      style = 'apartment';
-      break;
-    case 'hotel':
-      style = height > 28 ? 'office' : 'commercial';
-      break;
+    case 'office': style = 'office'; break;
+    case 'apartments': style = 'apartment'; break;
+    case 'hotel': style = height > 28 ? 'office' : 'commercial'; break;
     case 'commercial':
     case 'retail':
-    case 'roof':
-      style = 'commercial';
-      break;
-    case 'house':
-      style = context.hanok && area < 240 ? 'hanok' : 'house';
-      break;
-    case 'church':
-      style = 'church';
-      break;
+    case 'roof': style = 'commercial'; break;
+    case 'house': style = context.hanok && area < 240 ? 'hanok' : 'house'; break;
+    case 'church': style = 'church'; break;
     case 'school':
-    case 'hospital':
-      style = 'school';
-      break;
-    case 'industrial':
-      style = 'industrial';
-      break;
-    default:
-      style = 'commercial';
+    case 'hospital': style = 'school'; break;
+    case 'industrial': style = 'industrial'; break;
+    default: style = 'commercial';
+  }
+  if (context.hongdae && kind === 'house' && r('hkh') < 0.12) style = 'hanok';
+
+  const floorRange = STYLE_FLOOR_RANGE[style] || [3.0, 3.6];
+  const bayRange = STYLE_BAY_RANGE[style] || [2.4, 3.6];
+  let floorHeight = floorRange[0] + r('fh') * (floorRange[1] - floorRange[0]);
+  const bayWidth = bayRange[0] + r('bw') * (bayRange[1] - bayRange[0]);
+
+  if (defaultish) {
+    const dense = context.hongdae || context.myeongdong;
+    if (context.hongdae) {
+      let floors = 2;
+      switch (kind) {
+        case 'commercial':
+        case 'retail':
+          if (major) {
+            floors = pickFloors(r('fl'), [0.18, 0.36, 0.28, 0.18]); // 2-5 stories
+            floorHeight = 3.35 + r('fh2') * 0.85;
+          } else {
+            const k = r('fl');
+            if (area < 55) floors = k < 0.35 ? 1 : 2;
+            else if (area < 180) floors = k < 0.18 ? 1 : k < 0.68 ? 2 : 3;
+            else floors = k < 0.12 ? 1 : k < 0.5 ? 2 : k < 0.84 ? 3 : 4;
+            floorHeight = 3.05 + r('fh2') * 0.9;
+          }
+          if (kind === 'retail') { floors = Math.min(floors, 3); }
+          break;
+        case 'house':
+          floors = pickFloors(r('fl'), [0.24, 0.49, 0.27]);
+          floorHeight = 2.85 + r('fh2') * 0.55;
+          break;
+        case 'hanok':
+          floors = r('fl') < 0.14 ? 2 : 1;
+          floorHeight = 2.75 + r('fh2') * 0.45;
+          break;
+        case 'office':
+          floors = major ? pickFloors(r('fl'), [0.18, 0.28, 0.28, 0.18, 0.08]) + 4 : pickFloors(r('fl'), [0.35, 0.35, 0.2, 0.1]) + 2;
+          floorHeight = 3.55 + r('fh2') * 0.45;
+          break;
+        case 'apartments':
+          floors = major ? 8 + Math.floor(r('fl') * 7) : 4 + Math.floor(r('fl') * 6);
+          floorHeight = 2.9 + r('fh2') * 0.25;
+          break;
+        case 'hotel':
+          floors = 4 + Math.floor(r('fl') * 5);
+          floorHeight = 3.3 + r('fh2') * 0.4;
+          break;
+        case 'industrial':
+          floors = r('fl') < 0.75 ? 1 : 2;
+          floorHeight = 4.5 + r('fh2') * 0.9;
+          break;
+        case 'church':
+          floors = r('fl') < 0.8 ? 1 : 2;
+          floorHeight = 4.2 + r('fh2') * 0.8;
+          break;
+        case 'school':
+        case 'hospital':
+          floors = 2 + Math.floor(r('fl') * 3);
+          floorHeight = 3.5 + r('fh2') * 0.35;
+          break;
+        default:
+          floors = 2 + Math.floor(r('fl') * 2);
+      }
+      height = floors * floorHeight;
+    } else if (dense) {
+      let floors = 3;
+      if (kind === 'commercial' || kind === 'retail') {
+        floors = major ? pickFloors(r('fl'), [0.2, 0.33, 0.27, 0.14, 0.06]) + 1 : 2 + Math.floor(r('fl') * 4);
+        floorHeight = 3.25 + r('fh2') * 0.75;
+      } else if (kind === 'house') {
+        floors = 1 + Math.floor(r('fl') * 3);
+        floorHeight = 2.85 + r('fh2') * 0.55;
+      } else if (kind === 'hanok') {
+        floors = 1;
+        floorHeight = 2.75 + r('fh2') * 0.4;
+      } else if (kind === 'office') {
+        floors = 4 + Math.floor(r('fl') * 6);
+        floorHeight = 3.55 + r('fh2') * 0.45;
+      } else if (kind === 'apartments') {
+        floors = 5 + Math.floor(r('fl') * 9);
+        floorHeight = 2.9 + r('fh2') * 0.25;
+      } else if (kind === 'hotel') {
+        floors = 4 + Math.floor(r('fl') * 7);
+        floorHeight = 3.3 + r('fh2') * 0.4;
+      } else if (kind === 'industrial') {
+        floors = r('fl') < 0.7 ? 1 : 2;
+        floorHeight = 4.4 + r('fh2') * 0.9;
+      } else {
+        floors = 2 + Math.floor(r('fl') * 3);
+      }
+      height = floors * floorHeight;
+    } else {
+      let floors = 3;
+      if (kind === 'commercial' || kind === 'retail') {
+        floors = 2 + Math.floor(r('fl') * (area > 300 ? 5 : 4));
+        floorHeight = 3.2 + r('fh2') * 0.75;
+      } else if (kind === 'house') {
+        floors = 1 + Math.floor(r('fl') * 3);
+        floorHeight = 2.85 + r('fh2') * 0.5;
+      } else if (kind === 'hanok') {
+        floors = 1;
+        floorHeight = 2.75 + r('fh2') * 0.4;
+      } else if (kind === 'office') {
+        floors = 4 + Math.floor(r('fl') * 8);
+        floorHeight = 3.55 + r('fh2') * 0.45;
+      } else if (kind === 'apartments') {
+        floors = 5 + Math.floor(r('fl') * 10);
+        floorHeight = 2.9 + r('fh2') * 0.25;
+      } else if (kind === 'hotel') {
+        floors = 4 + Math.floor(r('fl') * 7);
+        floorHeight = 3.3 + r('fh2') * 0.4;
+      } else if (kind === 'industrial') {
+        floors = r('fl') < 0.72 ? 1 : 2;
+        floorHeight = 4.4 + r('fh2') * 0.9;
+      } else if (kind === 'church') {
+        floors = r('fl') < 0.8 ? 1 : 2;
+        floorHeight = 4.2 + r('fh2') * 0.8;
+      } else if (kind === 'school' || kind === 'hospital') {
+        floors = 2 + Math.floor(r('fl') * 4);
+        floorHeight = 3.5 + r('fh2') * 0.35;
+      } else {
+        floors = 2 + Math.floor(r('fl') * 3);
+      }
+      height = floors * floorHeight;
+    }
   }
 
   height = clamp(height, 3, MAX_BUILDING_HEIGHT);
@@ -268,7 +506,11 @@ function classifyBuilding(building, ring, context, hash) {
   if (minHeight > height - 1.4) minHeight = Math.max(0, height - 1.4);
   if (!(height - minHeight > 0.6)) return null;
 
-  return { kind, style, height, minHeight, area, hash };
+  return {
+    kind, style, height, minHeight, area, hash,
+    floorHeight, bayWidth, defaultish,
+    key,
+  };
 }
 
 function buildRibbonGeometry(points, halfWidth, y, uScale = 0.25, vScale = 0.25, startOffset = 0) {
@@ -291,8 +533,7 @@ function buildRibbonGeometry(points, halfWidth, y, uScale = 0.25, vScale = 0.25,
     let dn = next[1] - prev[1];
     const len = Math.hypot(de, dn);
     if (!(len > 1e-6)) return null;
-    de /= len;
-    dn /= len;
+    de /= len; dn /= len;
     const pE = dn;
     const pN = -de;
     left[i] = [p[0] + pE * halfWidth, p[1] + pN * halfWidth];
@@ -300,22 +541,15 @@ function buildRibbonGeometry(points, halfWidth, y, uScale = 0.25, vScale = 0.25,
   }
 
   for (let i = 0; i < n - 1; i++) {
-    const L0 = left[i];
-    const R0 = right[i];
-    const L1 = left[i + 1];
-    const R1 = right[i + 1];
+    const L0 = left[i], R0 = right[i], L1 = left[i + 1], R1 = right[i + 1];
     if (!L0 || !R0 || !L1 || !R1) continue;
     const u0 = 0;
     const u1 = 2 * halfWidth * uScale;
     const v0 = (dist[i] + startOffset) * vScale;
     const v1 = (dist[i + 1] + startOffset) * vScale;
     const verts = [
-      [L0, u0, v0, 0],
-      [R1, u1, v1, 2],
-      [R0, u1, v0, 1],
-      [L0, u0, v0, 0],
-      [L1, u0, v1, 3],
-      [R1, u1, v1, 2],
+      [L0, u0, v0], [R1, u1, v1], [R0, u1, v0],
+      [L0, u0, v0], [L1, u0, v1], [R1, u1, v1],
     ];
     for (const [pt, u, v] of verts) {
       positions.push(pt[0], y, -pt[1]);
@@ -343,8 +577,7 @@ function offsetPolyline(points, offset) {
     let dn = next[1] - prev[1];
     const len = Math.hypot(de, dn);
     if (!(len > 1e-6)) continue;
-    de /= len;
-    dn /= len;
+    de /= len; dn /= len;
     out.push([p[0] + dn * offset, p[1] - de * offset]);
   }
   return out.length >= 2 ? out : null;
@@ -361,14 +594,13 @@ function buildDashedRibbon(points, width, dashLen, gapLen, y, phase = 0) {
   let drawing = p0 < dashLen;
   let remain = drawing ? dashLen - p0 : cycle - p0;
   for (let i = 0; i < pts.length - 1; i++) {
-    let a = pts[i];
+    const a = pts[i];
     const b = pts[i + 1];
     let segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
     if (segLen < 1e-5) continue;
-    let sx = a[0];
-    let sy = a[1];
-    let dirE = (b[0] - a[0]) / segLen;
-    let dirN = (b[1] - a[1]) / segLen;
+    let sx = a[0], sy = a[1];
+    const dirE = (b[0] - a[0]) / segLen;
+    const dirN = (b[1] - a[1]) / segLen;
     let remainSeg = segLen;
     while (remainSeg > 1e-4) {
       const step = Math.min(remain, remainSeg);
@@ -381,14 +613,12 @@ function buildDashedRibbon(points, width, dashLen, gapLen, y, phase = 0) {
         const R0 = [sx - pE * half, sy - pN * half];
         const L1 = [ex + pE * half, ey + pN * half];
         const R1 = [ex - pE * half, ey - pN * half];
-        const tri = [L0, R1, R0, L0, L1, R1];
-        for (const pt of tri) {
+        for (const pt of [L0, R1, R0, L0, L1, R1]) {
           positions.push(pt[0], y, -pt[1]);
           uvs.push(0, 0);
         }
       }
-      sx = ex;
-      sy = ey;
+      sx = ex; sy = ey;
       remainSeg -= step;
       remain -= step;
       if (remain <= 1e-4) {
@@ -408,10 +638,286 @@ function buildDashedRibbon(points, width, dashLen, gapLen, y, phase = 0) {
   return geom;
 }
 
+function buildCurbGeometry(points, halfWidth, y0, y1, sideSign) {
+  const pts = cleanPolyline(points);
+  if (!pts) return null;
+  const positions = [];
+  const normals = [];
+  const uvs = [];
+  let dist = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (segLen < 1e-4) continue;
+    const de = (b[0] - a[0]) / segLen;
+    const dn = (b[1] - a[1]) / segLen;
+    const nE = dn, nN = -de; // left normal
+    const e0e = a[0] + nE * halfWidth * sideSign;
+    const e0n = a[1] + nN * halfWidth * sideSign;
+    const e1e = b[0] + nE * halfWidth * sideSign;
+    const e1n = b[1] + nN * halfWidth * sideSign;
+    // Face normal toward road center.
+    const fE = -nE * sideSign;
+    const fN = -nN * sideSign;
+    const u0 = dist * 0.58;
+    const u1 = (dist + segLen) * 0.58;
+    const verts = [
+      [e0e, y0, -e0n, u0, 0],
+      [e1e, y0, -e1n, u1, 0],
+      [e1e, y1, -e1n, u1, 0.09],
+      [e0e, y0, -e0n, u0, 0],
+      [e1e, y1, -e1n, u1, 0.09],
+      [e0e, y1, -e0n, u0, 0.09],
+    ];
+    for (const [x, y, z, u, v] of verts) {
+      positions.push(x, y, z);
+      normals.push(fE, 0, -fN);
+      uvs.push(u, v);
+    }
+    dist += segLen;
+  }
+  if (!positions.length) return null;
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  return geom;
+}
+
+function pointToSegment(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  if (len2 < 1e-9) return { dist: Math.hypot(px - ax, py - ay), x: ax, y: ay };
+  const t = clamp(((px - ax) * dx + (py - ay) * dy) / len2, 0, 1);
+  const x = ax + dx * t, y = ay + dy * t;
+  return { dist: Math.hypot(px - x, py - y), x, y };
+}
+
+function sampleAlong(points, step, phase = 0) {
+  const pts = cleanPolyline(points);
+  if (!pts) return [];
+  const out = [];
+  let carry = phase;
+  let total = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (segLen < 1e-4) continue;
+    const de = (b[0] - a[0]) / segLen;
+    const dn = (b[1] - a[1]) / segLen;
+    let s = carry;
+    while (s <= segLen) {
+      out.push({ e: a[0] + de * s, n: a[1] + dn * s, de, dn, dist: total + s });
+      s += step;
+    }
+    carry = s - segLen;
+    total += segLen;
+  }
+  return out;
+}
+
+function pushGroundQuad(builder, a, b, c, d, y, color = null, uvScale = 0.25) {
+  // a,b,c,d are [east, north] corners; ensure triangles face +Y.
+  const P = [a, b, c, d].map((p) => [p[0], y, -p[1]]);
+  const tris = [[0, 1, 2], [0, 2, 3]];
+  for (let ti = 0; ti < 2; ti++) {
+    let [i0, i1, i2] = tris[ti];
+    const p0 = P[i0], p1 = P[i1], p2 = P[i2];
+    const ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+    const vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+    const ny = uz * vx - ux * vz;
+    if (ny < 0) { const tmp = i1; i1 = i2; i2 = tmp; }
+    for (const idx of [i0, i1, i2]) {
+      const p = P[idx];
+      builder.positions.push(p[0], p[1], p[2]);
+      builder.normals.push(0, 1, 0);
+      builder.uvs.push(p[0] * uvScale, -p[2] * uvScale);
+      if (color && builder.colors) builder.colors.push(color.r, color.g, color.b);
+    }
+  }
+}
+
+function groundQuadsGeometry(quads, y, uvScale = 0.25) {
+  if (!quads.length) return null;
+  const builder = { positions: [], normals: [], uvs: [] };
+  for (const q of quads) pushGroundQuad(builder, q[0], q[1], q[2], q[3], y, null, uvScale);
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(builder.positions, 3));
+  geom.setAttribute('normal', new THREE.Float32BufferAttribute(builder.normals, 3));
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(builder.uvs, 2));
+  return geom;
+}
+
+function coloredGroundQuadsGeometry(patches) {
+  if (!patches.length) return null;
+  const builder = { positions: [], normals: [], uvs: [], colors: [] };
+  for (const p of patches) pushGroundQuad(builder, p.corners[0], p.corners[1], p.corners[2], p.corners[3], p.y, p.color, 0.26);
+  if (!builder.positions.length) return null;
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(builder.positions, 3));
+  geom.setAttribute('normal', new THREE.Float32BufferAttribute(builder.normals, 3));
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(builder.uvs, 2));
+  geom.setAttribute('color', new THREE.Float32BufferAttribute(builder.colors, 3));
+  return geom;
+}
+
 function makeBoxGeometry(centerE, centerN, yBase, w, h, d) {
   const g = new THREE.BoxGeometry(w, h, d);
   g.translate(centerE, yBase + h / 2, -centerN);
   return g;
+}
+
+function makeBoxRotated(centerE, centerN, yCenter, w, h, d, rotY = 0) {
+  const g = new THREE.BoxGeometry(w, h, d);
+  if (rotY) g.rotateY(rotY);
+  g.translate(centerE, yCenter, -centerN);
+  return g;
+}
+
+function makeCylinderGeometry(centerE, centerN, yBase, rTop, rBottom, h, segs = 8) {
+  const g = new THREE.CylinderGeometry(rTop, rBottom, h, segs, 1, false);
+  g.translate(centerE, yBase + h / 2, -centerN);
+  return g;
+}
+
+// Oriented footprint extents + frame for roofs. Returns corner mapper in authoring coords.
+function footprintFrame(ring) {
+  let cx = 0, cy = 0;
+  for (const p of ring) { cx += p[0]; cy += p[1]; }
+  cx /= ring.length;
+  cy /= ring.length;
+  let bestLen = 0, de = 1, dn = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i], b = ring[(i + 1) % ring.length];
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (len > bestLen) {
+      bestLen = len;
+      de = (b[0] - a[0]) / len;
+      dn = (b[1] - a[1]) / len;
+    }
+  }
+  const pe = -dn, pn = de;
+  let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+  for (const p of ring) {
+    const u = (p[0] - cx) * de + (p[1] - cy) * dn;
+    const v = (p[0] - cx) * pe + (p[1] - cy) * pn;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+  const toWorld = (u, v, y) => {
+    const e = cx + u * de + v * pe;
+    const n = cy + u * dn + v * pn;
+    return [e, y, -n];
+  };
+  return { cx, cy, de, dn, pe, pn, minU, maxU, minV, maxV, toWorld };
+}
+
+function makeGableRoofGeometry(ring, baseY, overhang, rise) {
+  const f = footprintFrame(ring);
+  const u0 = f.minU - overhang;
+  const u1 = f.maxU + overhang;
+  const v0 = f.minV - overhang;
+  const v1 = f.maxV + overhang;
+  const vm = (v0 + v1) / 2;
+  const ridgeY = baseY + rise;
+  const positions = [];
+  const normals = [];
+  const uvs = [];
+  const A = f.toWorld(u0, v0, baseY);
+  const B = f.toWorld(u1, v0, baseY);
+  const C = f.toWorld(u1, v1, baseY);
+  const D = f.toWorld(u0, v1, baseY);
+  const R0 = f.toWorld(u0, vm, ridgeY);
+  const R1 = f.toWorld(u1, vm, ridgeY);
+
+  const addTri = (p0, p1, p2, uv0, uv1, uv2, outward) => {
+    let b = p1, c = p2, ub = uv1, uc = uv2;
+    const ux = b[0] - p0[0], uy = b[1] - p0[1], uz = b[2] - p0[2];
+    const vx = c[0] - p0[0], vy = c[1] - p0[1], vz = c[2] - p0[2];
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    let len = Math.hypot(nx, ny, nz) || 1;
+    nx /= len; ny /= len; nz /= len;
+    if (outward === 'up' ? ny < 0 : (nx * outward[0] + nz * outward[2]) < 0) {
+      b = p2; c = p1; ub = uv2; uc = uv1;
+      nx = -nx; ny = -ny; nz = -nz;
+    }
+    for (const [pt, uv] of [[p0, uv0], [b, ub], [c, uc]]) {
+      positions.push(pt[0], pt[1], pt[2]);
+      normals.push(nx, ny, nz);
+      uvs.push(uv[0], uv[1]);
+    }
+  };
+  const slopeLen = Math.hypot(vm - v0, rise) / 2.2;
+  const spanU = (u1 - u0) / 2.2;
+  const yOff = baseY / 2.2;
+  // South slope (v0 eave -> ridge)
+  const uvA = [0, 0], uvB = [spanU, 0], uvR1 = [spanU, slopeLen], uvR0 = [0, slopeLen];
+  addTri(A, B, R1, uvA, uvB, uvR1, 'up');
+  addTri(A, R1, R0, uvA, uvR1, uvR0, 'up');
+  // North slope (v1 eave -> ridge)
+  addTri(D, R0, R1, [0, 0], [0, slopeLen], [spanU, slopeLen], 'up');
+  addTri(D, R1, C, [0, 0], [spanU, slopeLen], [spanU, 0], 'up');
+  // Gable ends
+  const outA = f.toWorld(u0 - 1, (v0 + v1) / 2, baseY);
+  const outB = f.toWorld(u1 + 1, (v0 + v1) / 2, baseY);
+  addTri(A, D, R0, [0, yOff], [0, yOff + (v1 - v0) / 2.2], [(v1 - v0) / 4.4, yOff + rise / 2.2], [outA[0] - f.cx, 0, outA[2] + f.cy]);
+  addTri(B, R1, C, [0, yOff], [(v1 - v0) / 4.4, yOff + rise / 2.2], [0, yOff + (v1 - v0) / 2.2], [outB[0] - f.cx, 0, outB[2] + f.cy]);
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  return geom;
+}
+
+function makeSawtoothRoofGeometry(ring, baseY, teeth, rise) {
+  const f = footprintFrame(ring);
+  const u0 = f.minU - 0.2;
+  const u1 = f.maxU + 0.2;
+  const v0 = f.minV - 0.2;
+  const v1 = f.maxV + 0.2;
+  const positions = [];
+  const normals = [];
+  const uvs = [];
+  const addTri = (p0, p1, p2) => {
+    const ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+    const vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    nx /= len; ny /= len; nz /= len;
+    for (const p of [p0, p1, p2]) {
+      positions.push(p[0], p[1], p[2]);
+      normals.push(nx, ny, nz);
+      uvs.push((p[0]) / 2.6, (-p[2]) / 2.6);
+    }
+  };
+  const n = clamp(Math.round(teeth), 2, 5);
+  for (let i = 0; i < n; i++) {
+    const ua = u0 + ((u1 - u0) * i) / n;
+    const ub = u0 + ((u1 - u0) * (i + 1)) / n;
+    const P0 = f.toWorld(ua, v0, baseY);
+    const P1 = f.toWorld(ua, v1, baseY);
+    const P2 = f.toWorld(ub, v1, baseY + rise);
+    const P3 = f.toWorld(ub, v0, baseY + rise);
+    const Q0 = f.toWorld(ub, v0, baseY);
+    const Q1 = f.toWorld(ub, v1, baseY);
+    // Slope faces up; vertical face faces +u.
+    addTri(P0, P1, P2);
+    addTri(P0, P2, P3);
+    addTri(P3, P2, Q1);
+    addTri(P3, Q1, Q0);
+  }
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  return geom;
 }
 
 export function createStreetScene({ canvas } = {}) {
@@ -430,13 +936,13 @@ export function createStreetScene({ canvas } = {}) {
   });
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.04;
+  renderer.toneMappingExposure = 1.0;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.shadowMap.autoUpdate = false;
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0xb9d0e2);
+  scene.background = new THREE.Color(0xb7cfe4);
   scene.fog = null;
 
   const camera = new THREE.PerspectiveCamera(58, 1, 0.5, 2600);
@@ -451,6 +957,9 @@ export function createStreetScene({ canvas } = {}) {
   worldRoot.name = 'world';
   scene.add(worldRoot);
 
+  let worldLabelTexture = null;
+  let worldLabelMaterial = null;
+
   // Shared material factory (PBR standard materials with albedo, normal and ORM maps).
   function material(key, create) {
     if (!materials.has(key)) {
@@ -458,6 +967,32 @@ export function createStreetScene({ canvas } = {}) {
       materials.set(key, mat);
     }
     return materials.get(key);
+  }
+
+  function applyAtlasShader(mat) {
+    mat.onBeforeCompile = (shader) => {
+      shader.vertexShader = 'attribute vec4 aAtlas;\nvarying vec4 vAtlas;\n' + shader.vertexShader;
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <uv_vertex>',
+        '#include <uv_vertex>\n  vAtlas = aAtlas;',
+      );
+      shader.fragmentShader = 'varying vec4 vAtlas;\n' + shader.fragmentShader;
+      shader.fragmentShader = shader.fragmentShader.replace(
+        'void main() {',
+        `vec2 atlasTileUv( vec2 tile ) {
+          vec2 t = fract( tile );
+          return vAtlas.xy + t * vAtlas.zw;
+        }
+        void main() {`,
+      );
+      shader.fragmentShader = shader.fragmentShader
+        .replace('texture2D( map, vMapUv )', 'texture2D( map, atlasTileUv( vMapUv ) )')
+        .replace(/texture2D\( normalMap, vNormalMapUv \)/g, 'texture2D( normalMap, atlasTileUv( vMapUv ) )')
+        .replace('texture2D( roughnessMap, vRoughnessMapUv )', 'texture2D( roughnessMap, atlasTileUv( vMapUv ) )')
+        .replace('texture2D( metalnessMap, vMetalnessMapUv )', 'texture2D( metalnessMap, atlasTileUv( vMapUv ) )');
+    };
+    mat.customProgramCacheKey = () => 'facade-atlas-v1';
+    return mat;
   }
 
   function pbrFromSurface(surface, opts = {}) {
@@ -470,8 +1005,12 @@ export function createStreetScene({ canvas } = {}) {
       side = THREE.FrontSide,
       transparent = false,
       opacity = 1,
+      vertexColors = false,
+      emissive = 0x000000,
+      emissiveMap = null,
+      emissiveIntensity = 1.0,
     } = opts;
-    return new THREE.MeshStandardMaterial({
+    const params = {
       color,
       map: surface.map,
       normalMap: surface.normalMap,
@@ -484,95 +1023,145 @@ export function createStreetScene({ canvas } = {}) {
       side,
       transparent,
       opacity,
-    });
+      vertexColors,
+    };
+    if (emissiveMap) {
+      params.emissive = new THREE.Color(emissive);
+      params.emissiveMap = emissiveMap;
+      params.emissiveIntensity = emissiveIntensity;
+    }
+    return new THREE.MeshStandardMaterial(params);
   }
 
-  const wallToneTints = [
-    new THREE.Color(1, 1, 1),
-    new THREE.Color(0.965, 0.945, 0.905),
-    new THREE.Color(0.93, 0.955, 0.995),
-    new THREE.Color(0.985, 0.915, 0.865),
-  ];
-  const gamcheonTints = [
-    new THREE.Color(1, 1, 1),
-    new THREE.Color(0.82, 0.94, 1.02),
-    new THREE.Color(1.0, 0.84, 0.85),
-    new THREE.Color(0.88, 1.0, 0.87),
-  ];
   const styleEnvIntensity = {
-    office: 1.15,
-    commercial: 1.1,
-    apartment: 0.95,
-    house: 0.8,
-    hanok: 0.75,
-    church: 0.85,
-    school: 0.9,
-    industrial: 0.95,
+    office: 1.18,
+    commercial: 1.12,
+    apartment: 0.98,
+    house: 0.85,
+    hanok: 0.8,
+    church: 0.88,
+    school: 0.92,
+    industrial: 0.98,
   };
 
-  function getWallMaterial(style, toneIdx, gamcheon = false) {
-    const key = `wall:${style}:${toneIdx}:${gamcheon ? 'g' : 'n'}`;
+  function getWallMaterial(style) {
+    const key = `wall:${style}`;
     return material(key, () => {
       const tex = textures.facades[style];
       const mat = pbrFromSurface(tex, {
-        normalScale: 1.15,
+        normalScale: 1.55,
         envMapIntensity: styleEnvIntensity[style] || 1,
+        vertexColors: true,
       });
-      const tint = gamcheon && (style === 'house' || style === 'apartment')
-        ? gamcheonTints[toneIdx]
-        : wallToneTints[toneIdx];
-      mat.color.copy(tint);
+      applyAtlasShader(mat);
       return mat;
     });
   }
 
-  function getStorefrontMaterial(variant, toneIdx) {
-    const key = `store:${variant}:${toneIdx}`;
+  function getStorefrontMaterial(variant) {
+    const key = `store:${variant}`;
     return material(key, () => {
-      const mat = pbrFromSurface(textures.storefronts[variant], {
-        normalScale: 1.1,
+      const tex = textures.storefronts[variant];
+      return pbrFromSurface(tex, {
+        normalScale: 1.2,
         envMapIntensity: 0.95,
+        vertexColors: true,
+        emissive: 0xffffff,
+        emissiveMap: tex.emissiveMap,
+        emissiveIntensity: 0.48,
       });
-      mat.color.copy(wallToneTints[toneIdx]);
-      return mat;
     });
   }
 
-  function getRoofMaterial(kind, toneIdx) {
-    const key = `roof:${kind}:${toneIdx}`;
+  function getRoofMaterial(kind) {
+    const key = `roof:${kind}`;
     return material(key, () => {
       const mat = pbrFromSurface(textures.surfaces[kind], {
-        normalScale: kind === 'roof_tile' ? 1.5 : 1.0,
-        envMapIntensity: 0.75,
+        normalScale: kind === 'roof_tile' ? 1.7 : 1.15,
+        envMapIntensity: 0.72,
+        vertexColors: true,
+        side: THREE.DoubleSide,
       });
-      const tints = [
-        new THREE.Color(1, 1, 1),
-        new THREE.Color(0.92, 0.9, 0.86),
-        new THREE.Color(0.85, 0.88, 0.92),
-        new THREE.Color(1.02, 0.94, 0.86),
-      ];
-      mat.color.copy(tints[toneIdx]);
       return mat;
     });
   }
 
   function getTrimMaterial() {
     return material('trim', () =>
-      pbrFromSurface(textures.surfaces.trim, { normalScale: 1.0, envMapIntensity: 0.7 }),
+      pbrFromSurface(textures.surfaces.trim, {
+        normalScale: 1.0,
+        envMapIntensity: 0.66,
+        vertexColors: true,
+      }),
+    );
+  }
+
+  function getPropConcreteMaterial() {
+    return material('prop:concrete', () =>
+      pbrFromSurface(textures.surfaces.trim, {
+        normalScale: 0.9,
+        envMapIntensity: 0.55,
+        vertexColors: true,
+      }),
     );
   }
 
   function getMetalMaterial() {
     return material('metal', () =>
-      pbrFromSurface(textures.surfaces.metal, { normalScale: 1.1, envMapIntensity: 1.2 }),
+      pbrFromSurface(textures.surfaces.metal, {
+        normalScale: 1.2,
+        envMapIntensity: 1.1,
+        vertexColors: true,
+      }),
     );
+  }
+
+  function getPaintMaterial() {
+    return material('prop:paint', () =>
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        vertexColors: true,
+        roughness: 0.58,
+        metalness: 0.08,
+        envMapIntensity: 0.55,
+      }),
+    );
+  }
+
+  function getFoliageMaterial() {
+    return material('prop:foliage', () =>
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        vertexColors: true,
+        roughness: 0.86,
+        metalness: 0.0,
+        envMapIntensity: 0.5,
+      }),
+    );
+  }
+
+  function getSignMaterial(kind) {
+    const key = `sign:${kind}`;
+    return material(key, () => {
+      const atlas = textures.signs[kind];
+      return new THREE.MeshStandardMaterial({
+        map: atlas.map,
+        roughness: 0.56,
+        metalness: 0.04,
+        emissive: 0xffffff,
+        emissiveMap: atlas.map,
+        emissiveIntensity: 0.3,
+        envMapIntensity: 0.55,
+        side: THREE.FrontSide,
+      });
+    });
   }
 
   function getGroundMaterial() {
     return material('ground', () =>
       pbrFromSurface(textures.surfaces.ground, {
-        normalScale: 1.1,
-        envMapIntensity: 0.65,
+        normalScale: 1.25,
+        envMapIntensity: 0.6,
         side: THREE.DoubleSide,
       }),
     );
@@ -580,22 +1169,48 @@ export function createStreetScene({ canvas } = {}) {
 
   function getAsphaltMaterial(kind) {
     return material(`asphalt:${kind}`, () => {
-      const tint = kind === 'major' ? 0xffffff : kind === 'secondary' ? 0xf4f1ea : 0xe9e2d6;
+      const tint = kind === 'major' ? 0xffffff : kind === 'secondary' ? 0xe9e7e2 : 0xdedbd4;
       return pbrFromSurface(textures.surfaces.asphalt, {
         color: tint,
-        normalScale: 1.5,
-        envMapIntensity: 0.6,
+        normalScale: 1.65,
+        envMapIntensity: 0.55,
         side: THREE.DoubleSide,
       });
+    });
+  }
+
+  function getPatchMaterial() {
+    return material('asphalt:patch', () => {
+      const mat = pbrFromSurface(textures.surfaces.asphalt, {
+        normalScale: 1.4,
+        envMapIntensity: 0.5,
+        vertexColors: true,
+        side: THREE.DoubleSide,
+      });
+      mat.polygonOffset = true;
+      mat.polygonOffsetFactor = -1;
+      mat.polygonOffsetUnits = -1;
+      return mat;
     });
   }
 
   function getSidewalkMaterial() {
     return material('sidewalk', () =>
       pbrFromSurface(textures.surfaces.sidewalk, {
-        color: 0xe6e0d4,
-        normalScale: 1.4,
-        envMapIntensity: 0.5,
+        color: 0xf2ede4,
+        normalScale: 1.85,
+        envMapIntensity: 0.55,
+        side: THREE.DoubleSide,
+      }),
+    );
+  }
+
+  function getPedestrianMaterial() {
+    return material('pedestrian', () =>
+      pbrFromSurface(textures.surfaces.pedestrian, {
+        color: 0xf2eee6,
+        normalScale: 1.9,
+        envMapIntensity: 0.55,
         side: THREE.DoubleSide,
       }),
     );
@@ -604,7 +1219,7 @@ export function createStreetScene({ canvas } = {}) {
   function getGrassMaterial(tone = 0) {
     return material(`grass:${tone}`, () => {
       const mat = pbrFromSurface(textures.surfaces.grass, {
-        normalScale: 1.2,
+        normalScale: 1.25,
         envMapIntensity: 0.5,
         side: THREE.DoubleSide,
       });
@@ -615,18 +1230,17 @@ export function createStreetScene({ canvas } = {}) {
 
   function getWaterMaterial() {
     return material('water', () => {
-      const mat = new THREE.MeshPhysicalMaterial({
+      return new THREE.MeshPhysicalMaterial({
         color: 0x315d78,
-        roughness: 0.08,
+        roughness: 0.07,
         metalness: 0.08,
         normalMap: textures.waterNormal,
-        normalScale: new THREE.Vector2(0.7, 0.7),
+        normalScale: new THREE.Vector2(0.75, 0.75),
         clearcoat: 1.0,
-        clearcoatRoughness: 0.06,
-        envMapIntensity: 1.6,
+        clearcoatRoughness: 0.05,
+        envMapIntensity: 1.65,
         side: THREE.DoubleSide,
       });
-      return mat;
     });
   }
 
@@ -653,20 +1267,19 @@ export function createStreetScene({ canvas } = {}) {
 
   function getLeafMaterial() {
     return material('leaf', () => {
-      const mat = new THREE.MeshStandardMaterial({
+      return new THREE.MeshStandardMaterial({
         color: 0xffffff,
         map: textures.leafMap,
         roughness: 0.86,
         metalness: 0.0,
         envMapIntensity: 0.55,
       });
-      return mat;
     });
   }
 
   // Lighting: HDRI image-based lighting + directional sun with contact shadows.
-  const hemisphere = new THREE.HemisphereLight(0xdfeeff, 0x9d9280, 0.14);
-  const sun = new THREE.DirectionalLight(0xfff1dd, 3.3);
+  const hemisphere = new THREE.HemisphereLight(0xe6f1ff, 0x8e8575, 0.16);
+  const sun = new THREE.DirectionalLight(0xfff0d8, 3.35);
   sun.castShadow = true;
   const shadowSize = isMobile ? 1024 : 2048;
   sun.shadow.mapSize.set(shadowSize, shadowSize);
@@ -693,6 +1306,50 @@ export function createStreetScene({ canvas } = {}) {
   ground.name = 'ground';
   ground.receiveShadow = true;
   scene.add(ground);
+
+  // Procedural midday sky dome (blue zenith, bright hazy horizon, subtle sun glow).
+  // The existing HDRI still drives image-based lighting and reflections.
+  const skyGeometry = new THREE.SphereGeometry(1800, 48, 24);
+  {
+    const pos = skyGeometry.getAttribute('position');
+    const colors = new Float32Array(pos.count * 3);
+    const cTop = new THREE.Color(0x5889bd);
+    const cHorizon = new THREE.Color(0xdfe7ec);
+    const cWarm = new THREE.Color(0xf1dcc0);
+    const dir = new THREE.Vector3();
+    const col = new THREE.Color();
+    const smooth = (a, b, x) => {
+      const t = clamp((x - a) / (b - a), 0, 1);
+      return t * t * (3 - 2 * t);
+    };
+    for (let i = 0; i < pos.count; i++) {
+      dir.set(pos.getX(i), pos.getY(i), pos.getZ(i)).normalize();
+      const up = clamp(dir.y, 0, 1);
+      const grad = Math.pow(smooth(0.0, 0.72, up), 0.82);
+      col.copy(cHorizon).lerp(cTop, grad);
+      const sunDot = Math.max(dir.x * SUN_DIRECTION.x + dir.y * SUN_DIRECTION.y + dir.z * SUN_DIRECTION.z, 0);
+      const horizonWarm = 1 - smooth(0.02, 0.18, dir.y);
+      col.lerp(cWarm, horizonWarm * 0.32 * (0.35 + 0.65 * sunDot));
+      col.r += sunDot ** 24 * 0.55;
+      col.g += sunDot ** 24 * 0.42;
+      col.b += sunDot ** 24 * 0.26;
+      if (dir.y < 0) col.multiplyScalar(0.78);
+      colors[i * 3] = col.r;
+      colors[i * 3 + 1] = col.g;
+      colors[i * 3 + 2] = col.b;
+    }
+    skyGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  }
+  const skyMaterial = new THREE.MeshBasicMaterial({
+    vertexColors: true,
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+  });
+  const skyDome = new THREE.Mesh(skyGeometry, skyMaterial);
+  skyDome.name = 'sky-dome';
+  skyDome.frustumCulled = false;
+  scene.add(skyDome);
 
   // HDRI environment (loads async, fallback keeps scene lit meanwhile).
   let envTexture = null;
@@ -736,13 +1393,13 @@ export function createStreetScene({ canvas } = {}) {
         envTexture = tex;
         envRenderTarget = pmrem.fromEquirectangular(tex);
         scene.environment = envRenderTarget.texture;
-        scene.environmentIntensity = 0.72;
+        scene.environmentIntensity = 0.8;
         scene.background = tex;
-        scene.backgroundIntensity = 0.34;
+        scene.backgroundIntensity = 0.42;
         scene.backgroundBlurriness = 0.0;
       } catch (err) {
         console.warn('HDRI setup failed', err);
-        scene.background = new THREE.Color(0xb9d0e2);
+        scene.background = new THREE.Color(0xb7cfe4);
       } finally {
         disposePmrem();
         finishReady();
@@ -756,13 +1413,13 @@ export function createStreetScene({ canvas } = {}) {
         return;
       }
       console.warn('HDRI load failed', err);
-      scene.background = new THREE.Color(0xb9d0e2);
+      scene.background = new THREE.Color(0xb7cfe4);
       disposePmrem();
       finishReady();
     },
   );
   // Need a subtle fill if HDRI takes a moment or fails.
-  const fill = new THREE.DirectionalLight(0xdfeaff, 0.35);
+  const fill = new THREE.DirectionalLight(0xdfeaff, 0.3);
   fill.position.set(-140, 90, -110);
   scene.add(fill);
 
@@ -847,6 +1504,14 @@ export function createStreetScene({ canvas } = {}) {
     }
     ssrTargets.length = 0;
     waterMaterial = null;
+    if (worldLabelMaterial) {
+      worldLabelMaterial.dispose();
+      worldLabelMaterial = null;
+    }
+    if (worldLabelTexture) {
+      worldLabelTexture.dispose();
+      worldLabelTexture = null;
+    }
     lastSunX = NaN;
     lastSunZ = NaN;
     shadowDirty = true;
@@ -860,22 +1525,44 @@ export function createStreetScene({ canvas } = {}) {
     });
   }
 
-  function addMergedMesh(geometryMap, key, mat, { castShadow = true, receiveShadow = true } = {}) {
-    const entry = geometryMap.get(key);
+  function addMergedMesh(entry, key, mat, { castShadow = true, receiveShadow = true } = {}) {
     if (!entry) return null;
     const merged = mergeGeometryList(entry.geometries);
     if (!merged) return null;
     const mesh = new THREE.Mesh(merged, mat);
     mesh.castShadow = castShadow;
     mesh.receiveShadow = receiveShadow;
+    mesh.name = key;
     worldRoot.add(mesh);
     entry.mesh = mesh;
     return mesh;
   }
 
-  function pushWallQuad(entryList, key, materialObj, ax, az, bx, bz, y0, y1, u0, u1, v0, v1, flipEdges) {
+  function pushColored(entryMap, key, mat, geometry, color, atlas = null) {
+    const g = colorizeGeometry(geometry, color, atlas);
+    let entry = entryMap.get(key);
+    if (!entry) {
+      entry = { material: mat, geometries: [] };
+      entryMap.set(key, entry);
+    }
+    entry.geometries.push(g);
+  }
+
+  function pushPlainGeometry(entryMap, key, mat, geometry) {
+    let entry = entryMap.get(key);
+    if (!entry) {
+      entry = { material: mat, geometries: [] };
+      entryMap.set(key, entry);
+    }
+    entry.geometries.push(geometry);
+  }
+
+  function pushWallQuad(
+    entryList, key, materialObj,
+    ax, az, bx, bz, y0, y1, u0, u1, v0, v1,
+    flipEdges, color = null, atlas = null,
+  ) {
     // ax,az,bx,bz are world three coordinates (east, -north).
-    // Rings that are CCW in XZ need every edge reversed so normals point outward.
     if (flipEdges) {
       const tx = ax; ax = bx; bx = tx;
       const tz = az; az = bz; bz = tz;
@@ -895,26 +1582,30 @@ export function createStreetScene({ canvas } = {}) {
       bx, y1, bz,
       ax, y1, az,
     ];
-    const normals = [
-      nx, 0, nz,
-      nx, 0, nz,
-      nx, 0, nz,
-      nx, 0, nz,
-      nx, 0, nz,
-      nx, 0, nz,
-    ];
-    const uvs = [
-      u0, v0,
-      u1, v0,
-      u1, v1,
-      u0, v0,
-      u1, v1,
-      u0, v1,
-    ];
+    const normals = [nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz];
+    const uvs = [u0, v0, u1, v0, u1, v1, u0, v0, u1, v1, u0, v1];
     const geom = new THREE.BufferGeometry();
     geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
     geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    const c = color || new THREE.Color(1, 1, 1);
+    const col = new Float32Array(18);
+    for (let i = 0; i < 6; i++) {
+      col[i * 3] = c.r;
+      col[i * 3 + 1] = c.g;
+      col[i * 3 + 2] = c.b;
+    }
+    geom.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    if (atlas) {
+      const aa = new Float32Array(24);
+      for (let i = 0; i < 6; i++) {
+        aa[i * 4] = atlas[0];
+        aa[i * 4 + 1] = atlas[1];
+        aa[i * 4 + 2] = atlas[2];
+        aa[i * 4 + 3] = atlas[3];
+      }
+      geom.setAttribute('aAtlas', new THREE.BufferAttribute(aa, 4));
+    }
     let entry = entryList.get(key);
     if (!entry) {
       entry = { material: materialObj, geometries: [] };
@@ -923,53 +1614,180 @@ export function createStreetScene({ canvas } = {}) {
     entry.geometries.push(geom);
   }
 
-  function addBuilding(building, context, wallGroups, roofGroups, storeGroups, trimGroups, propGroups) {
-    const rawRing = cleanRing(building?.outline);
-    if (!rawRing || ringArea(rawRing) < MIN_POLYGON_AREA) return;
-    const hash = hash01(`${building?.id ?? ''}:${building?.kind ?? ''}`);
-    const info = classifyBuilding(building, rawRing, context, hash);
-    if (!info) return;
-    const { style, height, minHeight, area } = info;
-    const ring = rawRing;
-    const cxN = ring.reduce((s, p) => s + p[0], 0) / ring.length;
-    const cyN = ring.reduce((s, p) => s + p[1], 0) / ring.length;
-    const flipEdges = signedAreaXZ(ring) > 0;
-    const toneIdx = Math.floor(hash * 4) % 4;
-    const gamcheon = context.gamcheon && (style === 'house' || style === 'apartment');
+  function atlasCellUv(atlas, cols, rows, idx) {
+    const col = idx % cols;
+    const row = Math.floor(idx / cols) % rows;
+    return {
+      u0: col / cols,
+      u1: (col + 1) / cols,
+      v0: 1 - (row + 1) / rows,
+      v1: 1 - row / rows,
+    };
+  }
 
-    const storefrontStyle = ['office', 'commercial', 'hotel', 'retail'].includes(
-      String(building?.kind || '').toLowerCase(),
-    ) || style === 'commercial' || style === 'office';
-    let bandTop = 0;
-    if (
-      minHeight < 0.5 &&
-      height >= 7 &&
-      storefrontStyle &&
-      style !== 'house' &&
-      style !== 'hanok' &&
-      style !== 'church' &&
-      style !== 'industrial' &&
-      style !== 'school'
-    ) {
-      bandTop = Math.min(4.2, height * 0.45);
+  function pushSignQuad(signGroups, key, mat, ax, az, bx, bz, t0, t1, y0, y1, cell, flipEdges, eps = 0.075) {
+    if (flipEdges) {
+      const tx = ax; ax = bx; bx = tx;
+      const tz = az; az = bz; bz = tz;
     }
-    const bayWidth = STYLE_BAY_WIDTH[style] || 3.0;
-    const floorHeight = STYLE_FLOOR_HEIGHT[style] || 3.2;
-    const upperBottom = bandTop > 0 ? bandTop : minHeight;
-    const upperTop = height;
-    const upperFloors = Math.max(1, Math.round((upperTop - upperBottom) / floorHeight));
-    const upperVMax = upperFloors;
+    const ex = bx - ax;
+    const ez = bz - az;
+    const len = Math.hypot(ex, ez) || 1;
+    const nx = -ez / len;
+    const nz = ex / len;
+    const x0 = ax + ex * t0 + nx * eps;
+    const z0 = az + ez * t0 + nz * eps;
+    const x1 = ax + ex * t1 + nx * eps;
+    const z1 = az + ez * t1 + nz * eps;
+    const positions = [
+      x0, y0, z0,
+      x1, y0, z1,
+      x1, y1, z1,
+      x0, y0, z0,
+      x1, y1, z1,
+      x0, y1, z0,
+    ];
+    const normals = [nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz, nx, 0, nz];
+    const uvs = [
+      cell.u0, cell.v0, cell.u1, cell.v0, cell.u1, cell.v1,
+      cell.u0, cell.v0, cell.u1, cell.v1, cell.u0, cell.v1,
+    ];
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    pushPlainGeometry(signGroups, key, mat, geom);
+  }
 
-    const wallMat = getWallMaterial(style, toneIdx, gamcheon);
-    const wallKey = `wall:${style}:${toneIdx}:${gamcheon ? 'g' : 'n'}`;
-    const storeVariant = Math.floor(hash * 97) % 4;
-    const storeTone = toneIdx % 3;
-    const storeMat = getStorefrontMaterial(storeVariant, storeTone);
-    const storeKey = `store:${storeVariant}:${storeTone}`;
+  function makeVerticalSignGeometry(mountE, mountN, outE, outN, y0, y1, cell, protrude = 0.85) {
+    const len = Math.hypot(outE, outN) || 1;
+    const ne = outE / len;
+    const nn = outN / len;
+    const px = mountE + ne * 0.08;
+    const pn = mountN + nn * 0.08;
+    const qx = px + ne * protrude;
+    const qn = pn + nn * protrude;
+    const P0 = [px, y0, -pn];
+    const Q0 = [qx, y0, -qn];
+    const Q1 = [qx, y1, -qn];
+    const P1 = [px, y1, -pn];
+    const positions = [];
+    const normals = [];
+    const uvs = [];
+    const addTri = (a, b, c, ua, ub, uc) => {
+      const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+      const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+      let nx = uy * vz - uz * vy;
+      let ny = uz * vx - ux * vz;
+      let nz = ux * vy - uy * vx;
+      const l = Math.hypot(nx, ny, nz) || 1;
+      nx /= l; ny /= l; nz /= l;
+      for (const [p, uv] of [[a, ua], [b, ub], [c, uc]]) {
+        positions.push(p[0], p[1], p[2]);
+        normals.push(nx, ny, nz);
+        uvs.push(uv[0], uv[1]);
+      }
+    };
+    // Face A
+    addTri(P0, Q0, Q1, [cell.u0, cell.v0], [cell.u1, cell.v0], [cell.u1, cell.v1]);
+    addTri(P0, Q1, P1, [cell.u0, cell.v0], [cell.u1, cell.v1], [cell.u0, cell.v1]);
+    // Face B (opposite winding, mirrored U so text reads from both sides)
+    addTri(P0, Q1, Q0, [cell.u1, cell.v1], [cell.u0, cell.v1], [cell.u0, cell.v0]);
+    addTri(P0, P1, Q1, [cell.u1, cell.v0], [cell.u1, cell.v1], [cell.u0, cell.v1]);
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    return geom;
+  }
 
-    for (let i = 0; i < ring.length; i++) {
-      const a = ring[i];
-      const b = ring[(i + 1) % ring.length];
+  function addBuilding(info, context, groups, buildingIdx) {
+    const { building, ring, area, cx: cxN, cy: cyN } = info;
+    const hash = hash01(`${building?.id ?? ''}:${building?.kind ?? ''}`);
+    const classified = classifyBuilding(building, ring, context, hash, cxN, cyN);
+    if (!classified) return;
+    const { style, height, minHeight, floorHeight, bayWidth, key } = classified;
+    const r = (salt) => hash01(`${key}:${salt}`);
+    const flipEdges = signedAreaXZ(ring) > 0;
+
+    const {
+      wallGroups, roofGroups, storeGroups, trimGroups, propGroups, signGroups,
+    } = groups;
+
+    let bodyColor = pickColor(BODY_PALETTE, r('color'));
+    if (context.gamcheon && (style === 'house' || style === 'apartment') && r('gc') < 0.78) {
+      bodyColor = pickColor(GAMCHEON_PALETTE, r('gccolor'));
+    }
+    const trimColor = pickColor(TRIM_PALETTE, r('trim'));
+    const roofFlatColor = pickColor(ROOF_FLAT_PALETTE, r('roofflat'));
+    const roofTileColor = pickColor(ROOF_TILE_PALETTE, r('rooftile'));
+
+    // Storefront band (ground floor shops).
+    let storeEligible = style === 'commercial' || style === 'office';
+    if (style === 'house' && (context.hongdae || context.myeongdong)) {
+      const chance = context.hongdae ? 0.52 : 0.35;
+      if (r('shop') < chance) storeEligible = true;
+    }
+    let bandTop = 0;
+    if (minHeight < 0.5 && storeEligible && height >= 2.8) {
+      const firstFloor = 2.9 + r('fh1') * 1.5;
+      if (height <= firstFloor + 1.55) bandTop = height;
+      else bandTop = Math.min(firstFloor, height - 2.0);
+    }
+    const hasUpper = height - bandTop > 0.45;
+    const shopWidth = 3.0 + r('shopw') * 1.6;
+
+    const facadeTex = textures.facades[style];
+    const cellCount = facadeTex.cols * facadeTex.rows;
+    const cellVariant = Math.floor(r('cell') * cellCount) % cellCount;
+    const cellCol = cellVariant % facadeTex.cols;
+    const cellRow = Math.floor(cellVariant / facadeTex.cols);
+    const wallAtlas = [
+      cellCol / facadeTex.cols,
+      1 - (cellRow + 1) / facadeTex.rows,
+      1 / facadeTex.cols,
+      1 / facadeTex.rows,
+    ];
+    const wallMat = getWallMaterial(style);
+    const wallKey = `wall:${style}`;
+    const storeVariant = Math.floor(r('store') * 4) % 4;
+    const storeMat = getStorefrontMaterial(storeVariant);
+    const storeKey = `store:${storeVariant}`;
+    const storeColor = pickColor(STORE_TINT_PALETTE, r('storecolor'));
+
+    const upperBottom = bandTop > 0 ? bandTop : Math.max(0.02, minHeight);
+    const upperFloors = Math.max(1, Math.round((height - upperBottom) / floorHeight));
+    const fullFloors = Math.max(1, Math.round((height - Math.max(0.02, minHeight)) / floorHeight));
+
+    // Roof silhouette variety.
+    const roofR = r('rooftype');
+    let roofType = 'flat';
+    if (style === 'hanok') roofType = 'gable';
+    else if (style === 'church') roofType = roofR < 0.72 ? 'gable' : 'flat';
+    else if (style === 'house') roofType = height <= 11.5 && roofR < 0.62 ? 'gable' : 'flat';
+    else if (style === 'commercial' && height <= 5.4 && r('lowroof') < 0.4) roofType = 'gable';
+    else if (style === 'industrial' && roofR < 0.55) roofType = 'sawtooth';
+
+    let parapetH = 0.25 + r('parapet') * 0.4;
+    if (roofType === 'gable') parapetH = 0.1 + r('parapet') * 0.12;
+    else if (style === 'house') parapetH = 0.15 + r('parapet') * 0.25;
+    else if (style === 'office') parapetH = 0.45 + r('parapet') * 0.45;
+    else if (style === 'commercial') parapetH = 0.3 + r('parapet') * 0.45;
+    else if (style === 'industrial') parapetH = 0.2 + r('parapet') * 0.25;
+    const trimMat = getTrimMaterial();
+
+    const labelCell = context.labelCellByBuilding ? context.labelCellByBuilding.get(buildingIdx) : undefined;
+    const signHMat = getSignMaterial('horizontal');
+    const signVMat = getSignMaterial('vertical');
+    const signageRegion = context.hongdae || context.myeongdong;
+    const signDensity = signageRegion ? 0.94 : 0.78;
+    const secondSignChance = signageRegion ? 0.62 : 0.28;
+    const verticalSignChance = signageRegion ? 0.48 : 0.14;
+    let labelSignPlaced = false;
+
+    for (let iEdge = 0; iEdge < ring.length; iEdge++) {
+      const a = ring[iEdge];
+      const b = ring[(iEdge + 1) % ring.length];
       if (!a || !b) continue;
       const ax = a[0];
       const az = -a[1];
@@ -977,116 +1795,253 @@ export function createStreetScene({ canvas } = {}) {
       const bz = -b[1];
       const edgeLen = Math.hypot(bx - ax, bz - az);
       if (edgeLen < 0.3) continue;
+
+      let bays = 1;
       if (bandTop > 0) {
-        const bays = Math.max(1, Math.round(edgeLen / 4.2));
+        bays = Math.max(1, Math.round(edgeLen / shopWidth));
         pushWallQuad(
-          storeGroups,
-          storeKey,
-          storeMat,
+          storeGroups, storeKey, storeMat,
           ax, az, bx, bz,
           0.02, bandTop,
           0, bays,
           0, 1,
-          flipEdges,
+          flipEdges, storeColor, null,
         );
-        pushWallQuad(
-          wallGroups,
-          wallKey,
-          wallMat,
-          ax, az, bx, bz,
-          bandTop, upperTop,
-          0, Math.max(1, Math.round(edgeLen / bayWidth)),
-          0, upperVMax,
-          flipEdges,
-        );
+        if (hasUpper) {
+          pushWallQuad(
+            wallGroups, wallKey, wallMat,
+            ax, az, bx, bz,
+            bandTop, height,
+            0, Math.max(1, Math.round(edgeLen / bayWidth)),
+            0, upperFloors,
+            flipEdges, bodyColor, wallAtlas,
+          );
+        }
       } else {
         pushWallQuad(
-          wallGroups,
-          wallKey,
-          wallMat,
+          wallGroups, wallKey, wallMat,
           ax, az, bx, bz,
-          Math.max(0.02, minHeight), upperTop,
+          Math.max(0.02, minHeight), height,
           0, Math.max(1, Math.round(edgeLen / bayWidth)),
-          0, upperVMax,
-          flipEdges,
+          0, fullFloors,
+          flipEdges, bodyColor, wallAtlas,
         );
       }
-    }
 
-    // Cornice / parapet trim band.
-    const trimMat = getTrimMaterial();
-    const trimTop = upperTop + (style === 'house' || style === 'hanok' ? 0.18 : 0.55);
-    for (let i = 0; i < ring.length; i++) {
-      const a = ring[i];
-      const b = ring[(i + 1) % ring.length];
-      const ax = a[0], az = -a[1], bx = b[0], bz = -b[1];
-      const edgeLen = Math.hypot(bx - ax, bz - az);
-      if (edgeLen < 0.3) continue;
-      pushWallQuad(trimGroups, 'trim', trimMat, ax, az, bx, bz, upperTop, trimTop, 0, edgeLen / 2.4, 0, 0.25, flipEdges);
-    }
+      // Cornice / parapet trim band.
+      pushWallQuad(
+        trimGroups, 'trim', trimMat,
+        ax, az, bx, bz,
+        height, height + parapetH,
+        0, Math.max(1, edgeLen / 2.4),
+        0, Math.max(0.12, parapetH / 2.0),
+        flipEdges, trimColor, null,
+      );
 
-    // Flat roof cap.
-    try {
-      const shape = new THREE.Shape();
-      shape.moveTo(ring[0][0], ring[0][1]);
-      for (let i = 1; i < ring.length; i++) shape.lineTo(ring[i][0], ring[i][1]);
-      shape.closePath();
-      const cap = new THREE.ShapeGeometry(shape, 1);
-      cap.rotateX(-Math.PI / 2);
-      cap.translate(0, upperTop + 0.12, 0);
-      scaleUv(cap, 1 / (style === 'hanok' || style === 'house' ? 2.8 : 6.5), 1 / (style === 'hanok' || style === 'house' ? 2.8 : 6.5));
-      const roofKind = style === 'house' || style === 'hanok' || style === 'church' ? 'roof_tile' : 'roof_flat';
-      const roofMat = getRoofMaterial(roofKind, toneIdx);
-      const roofKey = `roof:${roofKind}:${toneIdx}`;
-      let entry = roofGroups.get(roofKey);
-      if (!entry) {
-        entry = { material: roofMat, geometries: [] };
-        roofGroups.set(roofKey, entry);
-      }
-      entry.geometries.push(cap);
-    } catch {
-      // Skip triangulation failures.
-    }
-
-    // Rooftop mechanical boxes / water tanks for larger buildings.
-    const propMat = getMetalMaterial();
-    if (style !== 'house' && style !== 'hanok' && style !== 'church' && height >= 11 && area >= 110) {
-      const count = hash > 0.55 ? 2 : 1;
-      for (let k = 0; k < count; k++) {
-        const h2 = hash01(`${building?.id}:prop:${k}`);
-        const w = 1.5 + h2 * 2.2;
-        const d = 1.4 + hash01(`${building?.id}:propd:${k}`) * 2.0;
-        const ph = 0.8 + hash01(`${building?.id}:proph:${k}`) * 1.6;
-        const angle = h2 * Math.PI * 2;
-        const rad = Math.sqrt(hash01(`${building?.id}:propr:${k}`)) * 0.28;
-        const e = cxN + Math.cos(angle) * rad * Math.sqrt(area) * 0.5;
-        const n = cyN + Math.sin(angle) * rad * Math.sqrt(area) * 0.5;
-        if (!pointInPolygon(e, n, ring)) continue;
-        // Require the center, all four corners and the edge midpoints to stay
-        // inside the roof footprint so props never protrude over roof edges.
-        const fitsFootprint = (bw, bd) => {
-          const hw = bw / 2;
-          const hd = bd / 2;
-          const pts = [
-            [e, n],
-            [e - hw, n - hd], [e + hw, n - hd], [e + hw, n + hd], [e - hw, n + hd],
-            [e - hw, n], [e + hw, n], [e, n - hd], [e, n + hd],
-          ];
-          for (const [pe, pn] of pts) {
-            if (!pointInPolygon(pe, pn, ring)) return false;
+      if (bandTop > 0) {
+        // First-floor Korean shop signboards (one per shop bay).
+        const bayLen = edgeLen / bays;
+        const signH = clamp(bandTop * (0.26 + r(`sh${iEdge}`) * 0.06), 0.78, 1.25);
+        const signTop = bandTop - 0.17;
+        const signBottom = Math.max(0.42, signTop - signH);
+        for (let k = 0; k < bays; k++) {
+          const skipRoll = r(`sg${iEdge}:${k}`);
+          const useLabel = !labelSignPlaced && k === 0 && labelCell !== undefined && context.labelAtlas && worldLabelMaterial;
+          if (!useLabel && skipRoll > signDensity) continue;
+          const margin = bayLen * 0.06;
+          const t0 = (k * bayLen + margin) / edgeLen;
+          const t1 = ((k + 1) * bayLen - margin) / edgeLen;
+          if (useLabel) {
+            labelSignPlaced = true;
+            const cell = atlasCellUv(
+              context.labelAtlas, context.labelAtlas.cols, context.labelAtlas.rows, labelCell,
+            );
+            pushSignQuad(
+              signGroups, 'sign:label', worldLabelMaterial,
+              ax, az, bx, bz, t0, t1, signBottom, signTop, cell, flipEdges,
+            );
+          } else {
+            const atlas = textures.signs.horizontal;
+            const total = atlas.cols * atlas.rows;
+            const idx = Math.floor(r(`sch${iEdge}:${k}`) * total) % total;
+            const cell = atlasCellUv(atlas, atlas.cols, atlas.rows, idx);
+            pushSignQuad(
+              signGroups, 'sign:h', signHMat,
+              ax, az, bx, bz, t0, t1, signBottom, signTop, cell, flipEdges,
+            );
           }
-          return true;
-        };
-        let box = null;
-        if (fitsFootprint(w, d)) {
-          box = makeBoxGeometry(e, n, upperTop + 0.15, w, ph, d);
-        } else if (fitsFootprint(w * 0.55, d * 0.55)) {
-          box = makeBoxGeometry(e, n, upperTop + 0.15, w * 0.55, ph, d * 0.55);
         }
-        if (box) {
-          const entry = propGroups.get('props');
-          if (entry) entry.geometries.push(box);
-          else propGroups.set('props', { material: propMat, geometries: [box] });
+
+        // Second-floor sign strips on commercial buildings.
+        if (hasUpper && height - bandTop >= 2.6 && (style === 'commercial' || style === 'office') &&
+            r(`s2${iEdge}`) < secondSignChance) {
+          const segs = Math.max(1, Math.round(edgeLen / 3.7));
+          const segLen = edgeLen / segs;
+          const y1 = Math.min(height - 0.55, bandTop + 1.0);
+          const h2 = clamp(0.68 + r(`s2h${iEdge}`) * 0.28, 0.58, 0.98);
+          const y0 = y1 - h2;
+          const atlas = textures.signs.horizontal;
+          const total = atlas.cols * atlas.rows;
+          if (y1 - y0 > 0.4) {
+            for (let k = 0; k < segs; k++) {
+              if (r(`s2k${iEdge}:${k}`) > 0.74) continue;
+              const margin = segLen * 0.05;
+              const t0 = (k * segLen + margin) / edgeLen;
+              const t1 = ((k + 1) * segLen - margin) / edgeLen;
+              const idx = Math.floor(r(`s2c${iEdge}:${k}`) * total) % total;
+              const cell = atlasCellUv(atlas, atlas.cols, atlas.rows, idx);
+              pushSignQuad(
+                signGroups, 'sign:h', signHMat,
+                ax, az, bx, bz, t0, t1, y0, y1, cell, flipEdges, 0.07,
+              );
+            }
+          }
+        }
+
+        // Vertical protruding signs.
+        if ((style === 'commercial' || style === 'office') && edgeLen > 3.0 && height > bandTop + 2.1 &&
+            r(`vs${iEdge}`) < verticalSignChance) {
+          const s = r(`vsp${iEdge}`) < 0.5 ? 0.12 : 0.88;
+          let eax = ax, eaz = az, ebx = bx, ebz = bz;
+          if (flipEdges) {
+            const tx = eax; eax = ebx; ebx = tx;
+            const tz = eaz; eaz = ebz; ebz = tz;
+          }
+          const ex = ebx - eax;
+          const ez = ebz - eaz;
+          const el = Math.hypot(ex, ez) || 1;
+          const nx = -ez / el;
+          const nz = ex / el;
+          const mE = eax + ex * s;
+          const mN = -(eaz + ez * s);
+          const outE = nx;
+          const outN = -nz;
+          const vy0 = bandTop + 0.95 + r(`vsy${iEdge}`) * 1.25;
+          const vh = clamp(1.9 + r(`vsh${iEdge}`) * 0.9, 1.6, 3.0);
+          const vy1 = Math.min(height - 0.2, vy0 + vh);
+          if (vy1 - vy0 > 1.2) {
+            const atlas = textures.signs.vertical;
+            const total = atlas.cols * atlas.rows;
+            const idx = Math.floor(r(`vsc${iEdge}`) * total) % total;
+            const cell = atlasCellUv(atlas, atlas.cols, atlas.rows, idx);
+            const geom = makeVerticalSignGeometry(
+              mE, mN, outE, outN, vy0, vy1, cell, 0.68 + r(`vsw${iEdge}`) * 0.28,
+            );
+            pushPlainGeometry(signGroups, 'sign:v', signVMat, geom);
+          }
+        }
+      }
+    }
+
+    // Roof geometry.
+    if (roofType === 'gable') {
+      const frame = footprintFrame(ring);
+      const span = frame.maxV - frame.minV;
+      const overhang = style === 'hanok' ? 0.55 + r('ov') * 0.25 : style === 'church' ? 0.3 : 0.32 + r('ov') * 0.18;
+      const rise = style === 'church'
+        ? clamp(span * 0.45, 1.4, 4.2)
+        : style === 'hanok'
+          ? clamp(span * 0.32, 1.0, 2.6)
+          : clamp(span * 0.28, 0.7, 2.2);
+      const geom = makeGableRoofGeometry(ring, height + 0.02, overhang, rise);
+      pushColored(roofGroups, 'roof:roof_tile', getRoofMaterial('roof_tile'), geom, roofTileColor);
+    } else if (roofType === 'sawtooth') {
+      const geom = makeSawtoothRoofGeometry(
+        ring, height + 0.04, 2 + Math.floor(r('teeth') * 3), 0.9 + r('sawr') * 0.7,
+      );
+      pushColored(roofGroups, 'roof:roof_flat', getRoofMaterial('roof_flat'), geom, roofFlatColor);
+    } else {
+      try {
+        const shape = new THREE.Shape();
+        shape.moveTo(ring[0][0], ring[0][1]);
+        for (let i = 1; i < ring.length; i++) shape.lineTo(ring[i][0], ring[i][1]);
+        shape.closePath();
+        const cap = new THREE.ShapeGeometry(shape, 1);
+        cap.rotateX(-Math.PI / 2);
+        cap.translate(0, height + 0.1, 0);
+        scaleUv(
+          cap,
+          1 / (style === 'hanok' || style === 'house' ? 2.8 : 6.5),
+          1 / (style === 'hanok' || style === 'house' ? 2.8 : 6.5),
+        );
+        pushColored(roofGroups, 'roof:roof_flat', getRoofMaterial('roof_flat'), cap, roofFlatColor);
+      } catch {
+        // Skip triangulation failures.
+      }
+    }
+
+    // Rooftop props on flat roofs (water tanks, condensers, stair penthouses, vents).
+    if (roofType === 'flat' && area >= 40) {
+      const propMetal = getMetalMaterial();
+      const propConcrete = getPropConcreteMaterial();
+      const propTop = height + 0.14;
+      const fitsRect = (e, n, bw, bd) => {
+        const hw = bw / 2;
+        const hd = bd / 2;
+        const pts = [
+          [e, n],
+          [e - hw, n - hd], [e + hw, n - hd], [e + hw, n + hd], [e - hw, n + hd],
+          [e - hw, n], [e + hw, n], [e, n - hd], [e, n + hd],
+        ];
+        for (const [pe, pn] of pts) {
+          if (!pointInPolygon(pe, pn, ring)) return false;
+        }
+        return true;
+      };
+      const placeRect = (bw, bd, salt) => {
+        if (fitsRect(cxN, cyN, bw, bd)) return { e: cxN, n: cyN, bw, bd };
+        const maxR = 0.27 * Math.sqrt(area);
+        for (let t = 0; t < 8; t++) {
+          const ang = r(`${salt}:a${t}`) * Math.PI * 2;
+          const rad = Math.sqrt(r(`${salt}:r${t}`)) * maxR;
+          const e = cxN + Math.cos(ang) * rad;
+          const n = cyN + Math.sin(ang) * rad;
+          for (const s of [1, 0.62, 0.4]) {
+            if (fitsRect(e, n, bw * s, bd * s)) return { e, n, bw: bw * s, bd: bd * s };
+          }
+        }
+        return null;
+      };
+
+      if (area >= 120 && height >= 7 && r('pent') < 0.52) {
+        const spot = placeRect(1.8 + r('pw') * 1.2, 1.5 + r('pd') * 1.0, 'pent');
+        if (spot) {
+          const ph = 2.1 + r('ph') * 0.8;
+          const box = makeBoxGeometry(spot.e, spot.n, propTop, spot.bw, ph, spot.bd);
+          pushColored(propGroups, 'prop:concrete', propConcrete, box, pickColor(PENTHOUSE_PALETTE, r('pentc')));
+        }
+      }
+      const tankChance = style === 'office' || style === 'apartment' ? 0.46 : 0.32;
+      if (r('tank') < tankChance) {
+        const diam = 1.3 + r('td') * 0.7;
+        const spot = placeRect(diam, diam, 'tank');
+        if (spot) {
+          const th = 1.05 + r('th') * 1.0;
+          const rad = Math.min(spot.bw, spot.bd) * 0.5;
+          const cyl = makeCylinderGeometry(spot.e, spot.n, propTop, rad, rad, th, 10);
+          pushColored(propGroups, 'prop:metal', propMetal, cyl, pickColor(TANK_PALETTE, r('tc')));
+        }
+      }
+      if (area >= 70) {
+        const count = clamp(Math.round(area / 130 + r('acn') * 1.2), 1, 4);
+        for (let k = 0; k < count; k++) {
+          const bw = 0.85 + r(`acw${k}`) * 0.55;
+          const bd = 0.6 + r(`acd${k}`) * 0.4;
+          const spot = placeRect(bw, bd, `ac${k}`);
+          if (!spot) continue;
+          const ph = 0.55 + r(`ach${k}`) * 0.35;
+          const box = makeBoxGeometry(spot.e, spot.n, propTop, spot.bw, ph, spot.bd);
+          pushColored(propGroups, 'prop:metal', propMetal, box, pickColor(AC_PALETTE, r(`acc${k}`)));
+        }
+      }
+      if (r('vent') < 0.4) {
+        const nV = 1 + Math.floor(r('ventn') * 2);
+        for (let k = 0; k < nV; k++) {
+          const spot = placeRect(0.36, 0.36, `vent${k}`);
+          if (!spot) continue;
+          const vh = 0.55 + r(`vh${k}`) * 0.55;
+          const cyl = makeCylinderGeometry(spot.e, spot.n, propTop, 0.09, 0.11, vh, 6);
+          pushColored(propGroups, 'prop:metal', propMetal, cyl, new THREE.Color(0x9aa0a4));
         }
       }
     }
@@ -1100,44 +2055,555 @@ export function createStreetScene({ canvas } = {}) {
       return;
     }
     const context = detectRegion(world);
+
+    // Parse roads once: used for building classification, paving, furniture and crossings.
+    const roadInfos = [];
+    const majorSegments = [];
+    for (const road of world.roads || []) {
+      try {
+        const pts = cleanPolyline(road?.points);
+        if (!pts) continue;
+        const type = String(road?.type || '').toLowerCase();
+        const rawWidth = Number(road?.width);
+        let width = Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : 6;
+        const ped = PEDESTRIAN_ROADS.has(type);
+        if (ped) width = clamp(width, 2.5, 9);
+        else width = clamp(width, 4.5, 24);
+        const matKey = ROAD_MATERIAL[type] || 'minor';
+        const info = { road, id: road?.id, pts, type, width, half: width / 2, ped, matKey };
+        roadInfos.push(info);
+        if (!ped && width >= 6.4 && (matKey === 'major' || matKey === 'secondary')) {
+          for (let i = 0; i < pts.length - 1; i++) {
+            const a = pts[i], b = pts[i + 1];
+            majorSegments.push({ ax: a[0], ay: a[1], bx: b[0], by: b[1] });
+          }
+        }
+      } catch {
+        // skip malformed road
+      }
+    }
+    context.roadInfos = roadInfos;
+    context.nearMajor = (e, n, maxDist = 16) => {
+      for (let i = 0; i < majorSegments.length; i++) {
+        const s = majorSegments[i];
+        const minE = Math.min(s.ax, s.bx) - maxDist;
+        const maxE = Math.max(s.ax, s.bx) + maxDist;
+        if (e < minE || e > maxE) continue;
+        const minN = Math.min(s.ay, s.by) - maxDist;
+        const maxN = Math.max(s.ay, s.by) + maxDist;
+        if (n < minN || n > maxN) continue;
+        if (pointToSegment(e, n, s.ax, s.ay, s.bx, s.by).dist <= maxDist) return true;
+      }
+      return false;
+    };
+
+    // Building footprints.
+    const entries = [];
+    for (let i = 0; i < (world.buildings || []).length; i++) {
+      try {
+        const building = world.buildings[i];
+        const ring = cleanRing(building?.outline);
+        if (!ring) continue;
+        const area = ringArea(ring);
+        if (area < MIN_POLYGON_AREA) continue;
+        let cx = 0, cy = 0, minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+        for (const p of ring) {
+          cx += p[0]; cy += p[1];
+          if (p[0] < minE) minE = p[0];
+          if (p[0] > maxE) maxE = p[0];
+          if (p[1] < minN) minN = p[1];
+          if (p[1] > maxN) maxN = p[1];
+        }
+        entries.push({
+          index: i, building, ring, area,
+          cx: cx / ring.length, cy: cy / ring.length,
+          minE, maxE, minN, maxN,
+        });
+      } catch {
+        // skip malformed footprint
+      }
+    }
+
+    // Assign OSM named POIs to matching buildings for real Korean shop signs.
+    const labelByBuilding = new Map();
+    context.labelByBuilding = labelByBuilding;
+    context.labelCellByBuilding = labelByBuilding;
+    context.labelAtlas = null;
+    if (world.labels?.length && entries.length) {
+      const assignments = [];
+      const usedEntries = new Set();
+      for (const label of world.labels) {
+        try {
+          const name = String(label?.name || '').trim();
+          if (!name || name.length > 26) continue;
+          const kind = String(label?.kind || '').toLowerCase();
+          if (ADMIN_LABEL_KINDS.has(kind)) continue;
+          const lx = Number(label?.x);
+          const ly = Number(label?.y);
+          if (!Number.isFinite(lx) || !Number.isFinite(ly)) continue;
+          let insideBest = -1, insideArea = Infinity, nearBest = -1, nearDist = 14;
+          for (let ei = 0; ei < entries.length; ei++) {
+            const en = entries[ei];
+            if (lx < en.minE - 14 || lx > en.maxE + 14 || ly < en.minN - 14 || ly > en.maxN + 14) continue;
+            if (lx >= en.minE && lx <= en.maxE && ly >= en.minN && ly <= en.maxN &&
+                pointInPolygon(lx, ly, en.ring)) {
+              if (en.area < insideArea) {
+                insideArea = en.area;
+                insideBest = ei;
+              }
+            }
+            const d = Math.hypot(lx - en.cx, ly - en.cy);
+            if (d < nearDist) {
+              nearDist = d;
+              nearBest = ei;
+            }
+          }
+          const ei = insideBest >= 0 ? insideBest : nearBest;
+          if (ei < 0 || usedEntries.has(ei)) continue;
+          usedEntries.add(ei);
+          assignments.push({ ei, name });
+        } catch {
+          // skip malformed label
+        }
+      }
+      if (assignments.length) {
+        const texts = [];
+        const textIndex = new Map();
+        for (const a of assignments) {
+          if (!textIndex.has(a.name)) {
+            if (texts.length >= 32) continue;
+            textIndex.set(a.name, texts.length);
+            texts.push(a.name);
+          }
+        }
+        if (texts.length) {
+          const atlas = createLabelSignAtlas(renderer, texts);
+          if (atlas) {
+            context.labelAtlas = atlas;
+            worldLabelTexture = atlas.texture;
+            worldLabelMaterial = new THREE.MeshStandardMaterial({
+              map: atlas.texture,
+              roughness: 0.56,
+              metalness: 0.04,
+              emissive: 0xffffff,
+              emissiveMap: atlas.texture,
+              emissiveIntensity: 0.3,
+              envMapIntensity: 0.55,
+            });
+            for (const a of assignments) {
+              const idx = textIndex.get(a.name);
+              if (idx !== undefined && idx < atlas.count) labelByBuilding.set(a.ei, idx);
+            }
+          }
+        }
+      }
+    }
+
     const wallGroups = new Map();
     const roofGroups = new Map();
     const storeGroups = new Map();
     const trimGroups = new Map();
     const propGroups = new Map();
+    const signGroups = new Map();
+    const groups = { wallGroups, roofGroups, storeGroups, trimGroups, propGroups, signGroups };
 
-    // Buildings
-    for (const building of world.buildings || []) {
+    for (let i = 0; i < entries.length; i++) {
       try {
-        addBuilding(building, context, wallGroups, roofGroups, storeGroups, trimGroups, propGroups);
+        addBuilding(entries[i], context, groups, i);
       } catch {
         // Skip malformed footprints.
       }
     }
 
+    const roadGroups = new Map();
+    const sidewalkGeoms = [];
+    const pedGeoms = [];
+    const laneYellowGeoms = [];
+    const laneWhiteGeoms = [];
+    const patchQuads = [];
+    const crosswalkQuads = [];
+    const crossings = [];
+    const maxPatches = isMobile ? 70 : 170;
+
+    for (const info of roadInfos) {
+      try {
+        const { pts, width, half, ped, matKey, id } = info;
+        if (ped) {
+          const geom = buildRibbonGeometry(pts, half, 0.085, 0.72, 0.72);
+          if (geom) pedGeoms.push(geom);
+          continue;
+        }
+        // Road surface.
+        const geom = buildRibbonGeometry(pts, half, 0.03, 0.24, 0.24);
+        if (geom) {
+          let entry = roadGroups.get(matKey);
+          if (!entry) entry = { material: getAsphaltMaterial(matKey), geometries: [] };
+          entry.geometries.push(geom);
+          roadGroups.set(matKey, entry);
+        }
+        // Raised sidewalk strips with vertical curb faces.
+        for (const side of [-1, 1]) {
+          const offsetPts = offsetPolyline(pts, side * (half + 0.75));
+          const sw = offsetPts ? buildRibbonGeometry(offsetPts, 0.75, 0.14, 0.58, 0.52) : null;
+          if (sw) sidewalkGeoms.push(sw);
+          const curb = buildCurbGeometry(pts, half, 0.03, 0.14, side);
+          if (curb) sidewalkGeoms.push(curb);
+        }
+        // Lane markings.
+        if (width >= 6.4) {
+          const dash = buildDashedRibbon(pts, 0.16, 2.6, 2.8, 0.042, hash01(id) * 4);
+          if (dash) laneYellowGeoms.push(dash);
+        }
+        if (width >= 10.5) {
+          for (const side of [-1, 1]) {
+            const edge = offsetPolyline(pts, side * (half - 0.55));
+            const line = edge ? buildRibbonGeometry(edge, 0.065, 0.042, 1, 1) : null;
+            if (line) laneWhiteGeoms.push(line);
+          }
+        }
+        // Asphalt repair patches.
+        if (width >= 6 && patchQuads.length < maxPatches) {
+          const step = isMobile ? 64 : 36;
+          const samples = sampleAlong(pts, step, hash01(`${id}:patch`) * step);
+          for (let j = 0; j < samples.length && patchQuads.length < maxPatches; j++) {
+            const sm = samples[j];
+            if (sm.dist < 6) continue;
+            if (hash01(`${id}:ph:${j}`) > 0.55) continue;
+            const pE = sm.dn, pN = -sm.de;
+            const pw = width * (0.18 + hash01(`${id}:pw:${j}`) * 0.26);
+            const pl = 2.0 + hash01(`${id}:pl:${j}`) * 4.5;
+            const oe = sm.e + pE * (hash01(`${id}:po:${j}`) - 0.5) * width * 0.34;
+            const on = sm.n + pN * (hash01(`${id}:po:${j}`) - 0.5) * width * 0.34;
+            const corners = [
+              [oe - sm.de * pl / 2 - pE * pw / 2, on - sm.dn * pl / 2 - pN * pw / 2],
+              [oe + sm.de * pl / 2 - pE * pw / 2, on + sm.dn * pl / 2 - pN * pw / 2],
+              [oe + sm.de * pl / 2 + pE * pw / 2, on + sm.dn * pl / 2 + pN * pw / 2],
+              [oe - sm.de * pl / 2 + pE * pw / 2, on - sm.dn * pl / 2 + pN * pw / 2],
+            ];
+            const shade = 0.72 + hash01(`${id}:ps:${j}`) * 0.34;
+            const warm = hash01(`${id}:pd:${j}`) > 0.5;
+            const color = new THREE.Color(
+              shade * (warm ? 1.02 : 0.87),
+              shade * (warm ? 1.0 : 0.87),
+              shade * (warm ? 0.97 : 0.9),
+            );
+            patchQuads.push({ corners, y: 0.036, color });
+          }
+        }
+      } catch {
+        // skip malformed road
+      }
+    }
+
+    // Zebra crossings at wider intersections and road ends.
+    const vehWide = roadInfos.filter((r) => !r.ped && r.width >= 5.5);
+    const addCrossing = (e, n, de, dn, width) => {
+      if (crossings.length >= (isMobile ? 40 : 90)) return;
+      for (const c of crossings) {
+        if (Math.hypot(c.e - e, c.n - n) < 11) return;
+      }
+      crossings.push({ e, n, de, dn, width });
+    };
+    for (const A of vehWide) {
+      if (A.width < 6) continue;
+      const pts = A.pts;
+      for (let vi = 0; vi < pts.length; vi++) {
+        const P = pts[vi];
+        const prev = pts[Math.max(0, vi - 1)];
+        const next = pts[Math.min(pts.length - 1, vi + 1)];
+        let ade = next[0] - prev[0];
+        let adn = next[1] - prev[1];
+        const al = Math.hypot(ade, adn);
+        if (al < 1e-5) continue;
+        ade /= al; adn /= al;
+        let bestB = null;
+        let bestDist = 3.6;
+        for (const B of vehWide) {
+          if (B === A) continue;
+          for (let si = 0; si < B.pts.length - 1; si++) {
+            const p0 = B.pts[si], p1 = B.pts[si + 1];
+            if (P[0] < Math.min(p0[0], p1[0]) - 4 || P[0] > Math.max(p0[0], p1[0]) + 4 ||
+                P[1] < Math.min(p0[1], p1[1]) - 4 || P[1] > Math.max(p0[1], p1[1]) + 4) continue;
+            const res = pointToSegment(P[0], P[1], p0[0], p0[1], p1[0], p1[1]);
+            if (res.dist < bestDist) {
+              const bde = p1[0] - p0[0], bdn = p1[1] - p0[1];
+              const bl = Math.hypot(bde, bdn) || 1;
+              const cross = Math.abs(ade * (bdn / bl) - adn * (bde / bl));
+              if (cross > 0.4) {
+                bestDist = res.dist;
+                bestB = { width: B.width };
+              }
+            }
+          }
+        }
+        if (bestB) {
+          const sgn = hash01(`${A.id}:cs:${vi}`) > 0.5 ? 1 : -1;
+          const off = bestB.width * 0.5 + 2.6;
+          addCrossing(P[0] + ade * off * sgn, P[1] + adn * off * sgn, ade, adn, A.width);
+        }
+      }
+    }
+    const worldRadius = Number(world.radius) || 300;
+    for (const A of vehWide) {
+      if (A.width < 7) continue;
+      for (const end of [0, A.pts.length - 1]) {
+        const P = A.pts[end];
+        if (Math.hypot(P[0], P[1]) < worldRadius * 0.78) continue;
+        const other = A.pts[end === 0 ? 1 : A.pts.length - 2];
+        const de = P[0] - other[0];
+        const dn = P[1] - other[1];
+        const l = Math.hypot(de, dn) || 1;
+        addCrossing(P[0] - (de / l) * 5.0, P[1] - (dn / l) * 5.0, -de / l, -dn / l, A.width);
+      }
+    }
+    for (const c of crossings) {
+      const pE = -c.dn, pN = c.de;
+      const across = c.width * 0.84;
+      const sw = 0.5, gap = 0.5, depth = 3.0;
+      const count = Math.max(2, Math.floor((across + gap) / (sw + gap)));
+      const span = count * sw + (count - 1) * gap;
+      for (let k = 0; k < count; k++) {
+        const off = -span / 2 + sw / 2 + k * (sw + gap);
+        const ce = c.e + pE * off;
+        const cn = c.n + pN * off;
+        crosswalkQuads.push([
+          [ce - c.de * depth / 2 - pE * sw / 2, cn - c.dn * depth / 2 - pN * sw / 2],
+          [ce + c.de * depth / 2 - pE * sw / 2, cn + c.dn * depth / 2 - pN * sw / 2],
+          [ce + c.de * depth / 2 + pE * sw / 2, cn + c.dn * depth / 2 + pN * sw / 2],
+          [ce - c.de * depth / 2 + pE * sw / 2, cn - c.dn * depth / 2 + pN * sw / 2],
+        ]);
+      }
+    }
+    const crossGeom = groundQuadsGeometry(crosswalkQuads, 0.046, 0.4);
+    if (crossGeom) laneWhiteGeoms.push(crossGeom);
+
+    // Footprint occupancy grid for placing street furniture outside buildings.
+    const gridCell = 24;
+    const footprintGrid = new Map();
+    for (let ei = 0; ei < entries.length; ei++) {
+      const en = entries[ei];
+      const x0 = Math.floor(en.minE / gridCell);
+      const x1 = Math.floor(en.maxE / gridCell);
+      const y0 = Math.floor(en.minN / gridCell);
+      const y1 = Math.floor(en.maxN / gridCell);
+      for (let gx = x0; gx <= x1; gx++) {
+        for (let gy = y0; gy <= y1; gy++) {
+          const gk = `${gx}:${gy}`;
+          let arr = footprintGrid.get(gk);
+          if (!arr) {
+            arr = [];
+            footprintGrid.set(gk, arr);
+          }
+          arr.push(ei);
+        }
+      }
+    }
+    const isOccupied = (e, n) => {
+      const arr = footprintGrid.get(`${Math.floor(e / gridCell)}:${Math.floor(n / gridCell)}`);
+      if (!arr) return false;
+      for (const ei of arr) {
+        if (pointInPolygon(e, n, entries[ei].ring)) return true;
+      }
+      return false;
+    };
+
+    // Street furniture (merged into a few vertex-colored materials).
+    const propMetal = getMetalMaterial();
+    const propConcrete = getPropConcreteMaterial();
+    const propPaint = getPaintMaterial();
+    const propFoliage = getFoliageMaterial();
+    const COL = (h) => new THREE.Color(h);
+    const LAMP_POLE = COL(0x454c53);
+    const LAMP_HEAD = COL(0xe8dfc8);
+    const POLE_CONC = COL(0x8f8c84);
+    const POLE_ARM = COL(0x555a5f);
+    const BOLLARD_DARK = COL(0x3d444a);
+    const BOLLARD_YELLOW = COL(0xc7a13a);
+    const PLANTER = COL(0x989288);
+    const PLANTER_RIM = COL(0x7a756c);
+    const BIN_COLORS = [COL(0x2f5a45), COL(0x385a72), COL(0x5a5f63), COL(0x7a3b33)];
+    const SIGN_COLORS = [COL(0x2b5fa8), COL(0xb33a2e), COL(0xe8e6e0), COL(0x2f744d)];
+    const FOLIAGE = [COL(0x5e8048), COL(0x6f925b), COL(0x527141), COL(0x7a9a62)];
+
+    const addLamp = (e, n, armE, armN) => {
+      pushColored(propGroups, 'prop:metal', propMetal, makeCylinderGeometry(e, n, 0.1, 0.065, 0.095, 5.4, 6), LAMP_POLE);
+      pushColored(propGroups, 'prop:metal', propMetal, makeCylinderGeometry(e, n, 0.1, 0.115, 0.13, 0.32, 6), LAMP_POLE);
+      const rotY = Math.atan2(armN, armE);
+      pushColored(
+        propGroups, 'prop:metal', propMetal,
+        makeBoxRotated(e + armE * 0.62, n + armN * 0.62, 5.42, 1.3, 0.075, 0.075, rotY),
+        LAMP_POLE,
+      );
+      pushColored(
+        propGroups, 'prop:paint', propPaint,
+        makeBoxRotated(e + armE * 1.25, n + armN * 1.25, 5.34, 0.5, 0.14, 0.22, rotY),
+        LAMP_HEAD,
+      );
+    };
+    const addUtilityPole = (e, n, rotY) => {
+      pushColored(propGroups, 'prop:concrete', propConcrete, makeCylinderGeometry(e, n, 0.1, 0.1, 0.15, 8.0, 7), POLE_CONC);
+      pushColored(propGroups, 'prop:metal', propMetal, makeBoxRotated(e, n, 7.1, 1.9, 0.1, 0.1, rotY), POLE_ARM);
+      pushColored(propGroups, 'prop:metal', propMetal, makeBoxRotated(e, n, 7.55, 1.3, 0.08, 0.08, rotY), POLE_ARM);
+      pushColored(propGroups, 'prop:metal', propMetal, makeCylinderGeometry(e, n, 6.0, 0.2, 0.2, 0.5, 7), COL(0x8d9499));
+    };
+    const addBollard = (e, n, yellow) => {
+      pushColored(propGroups, 'prop:paint', propPaint, makeCylinderGeometry(e, n, 0.08, 0.07, 0.085, 0.78, 6), yellow ? BOLLARD_YELLOW : BOLLARD_DARK);
+      if (!yellow) pushColored(propGroups, 'prop:paint', propPaint, makeCylinderGeometry(e, n, 0.62, 0.079, 0.079, 0.1, 6), BOLLARD_YELLOW);
+    };
+    const addPlanter = (e, n, r) => {
+      pushColored(propGroups, 'prop:concrete', propConcrete, makeBoxGeometry(e, n, 0.1, 1.0, 0.52, 0.56), PLANTER);
+      pushColored(propGroups, 'prop:concrete', propConcrete, makeBoxGeometry(e, n, 0.56, 1.06, 0.07, 0.62), PLANTER_RIM);
+      for (let k = 0; k < 2; k++) {
+        const g = new THREE.IcosahedronGeometry(0.25 + r * 0.1, 0);
+        g.scale(1, 0.82, 1);
+        g.translate(e + (k ? 0.18 : -0.16), 0.85 + r * 0.14, -n + (k ? -0.05 : 0.05));
+        pushColored(propGroups, 'prop:foliage', propFoliage, g, FOLIAGE[(Math.floor(r * 37) + k) % FOLIAGE.length]);
+      }
+    };
+    const addBin = (e, n, idx) => {
+      pushColored(propGroups, 'prop:paint', propPaint, makeCylinderGeometry(e, n, 0.1, 0.2, 0.22, 0.82, 8), BIN_COLORS[idx % BIN_COLORS.length]);
+      pushColored(propGroups, 'prop:paint', propPaint, makeCylinderGeometry(e, n, 0.9, 0.23, 0.23, 0.08, 8), COL(0x3e4347));
+    };
+    const addTrafficSign = (e, n, rotY, idx) => {
+      pushColored(propGroups, 'prop:metal', propMetal, makeCylinderGeometry(e, n, 0.1, 0.045, 0.055, 2.85, 6), POLE_ARM);
+      pushColored(
+        propGroups, 'prop:paint', propPaint,
+        makeBoxRotated(e, n, 2.72, 0.62, 0.62, 0.045, rotY),
+        SIGN_COLORS[idx % SIGN_COLORS.length],
+      );
+    };
+
+    const maxLamps = isMobile ? 110 : 240;
+    const maxPoles = isMobile ? 90 : 200;
+    const maxBollards = isMobile ? 150 : 340;
+    const maxPlanters = isMobile ? 45 : 110;
+    const maxBins = isMobile ? 35 : 80;
+    const maxTraffic = isMobile ? 20 : 48;
+    let nLamps = 0, nPoles = 0, nBollards = 0, nPlanters = 0, nBins = 0, nTraffic = 0;
+
+    for (const info of roadInfos) {
+      const { pts, width, half, ped, matKey, type, id } = info;
+      if (ped) {
+        if (type === 'pedestrian' && width >= 3.0 && nBollards < maxBollards) {
+          for (const side of [-1, 1]) {
+            const samples = sampleAlong(pts, isMobile ? 8.5 : 5.8, hash01(`${id}:b${side}`) * 5);
+            for (let j = 0; j < samples.length && nBollards < maxBollards; j++) {
+              const sm = samples[j];
+              if (sm.dist < 2.5) continue;
+              const pE = sm.dn, pN = -sm.de;
+              const e = sm.e + pE * side * (half - 0.35);
+              const n = sm.n + pN * side * (half - 0.35);
+              if (isOccupied(e, n)) continue;
+              addBollard(e, n, hash01(`${id}:by:${j}`) > 0.72);
+              nBollards++;
+            }
+          }
+        }
+        if (type === 'pedestrian' || type === 'footway') {
+          const step = isMobile ? 26 : 17;
+          const samples = sampleAlong(pts, step, hash01(`${id}:pf`) * step);
+          for (let j = 0; j < samples.length; j++) {
+            const sm = samples[j];
+            if (sm.dist < 4) continue;
+            const side = j % 2 ? 1 : -1;
+            const pE = sm.dn, pN = -sm.de;
+            const off = Math.max(0.65, half - 0.85);
+            const e = sm.e + pE * side * off;
+            const n = sm.n + pN * side * off;
+            if (isOccupied(e, n)) continue;
+            const roll = hash01(`${id}:pfr:${j}`);
+            if (roll < 0.5 && nPlanters < maxPlanters && width >= 3.4) {
+              addPlanter(e, n, hash01(`${id}:pl:${j}`));
+              nPlanters++;
+            } else if (roll < 0.78 && nBins < maxBins) {
+              addBin(e, n, j);
+              nBins++;
+            }
+          }
+        }
+        continue;
+      }
+      const wide = matKey === 'major' || matKey === 'secondary' || type === 'tertiary';
+      if (wide && width >= 6 && nLamps < maxLamps) {
+        const step = isMobile ? 42 : 28;
+        const samples = sampleAlong(pts, step, hash01(`${id}:lp`) * step);
+        for (let j = 0; j < samples.length && nLamps < maxLamps; j++) {
+          const sm = samples[j];
+          if (sm.dist < 6) continue;
+          const side = j % 2 ? 1 : -1;
+          const pE = sm.dn, pN = -sm.de;
+          const e = sm.e + pE * side * (half + 0.55);
+          const n = sm.n + pN * side * (half + 0.55);
+          if (isOccupied(e, n)) continue;
+          addLamp(e, n, -side * pE, -side * pN);
+          nLamps++;
+          if (hash01(`${id}:bin:${j}`) > 0.78 && nBins < maxBins) {
+            const be = sm.e + pE * side * (half + 1.15);
+            const bn = sm.n + pN * side * (half + 1.15);
+            if (!isOccupied(be, bn)) {
+              addBin(be, bn, j);
+              nBins++;
+            }
+          }
+        }
+      }
+      if (!wide && matKey === 'minor' && width >= 4 && nPoles < maxPoles) {
+        const step = (isMobile ? 52 : 34) + hash01(`${id}:pol`) * 12;
+        const samples = sampleAlong(pts, step, hash01(`${id}:polp`) * 10);
+        for (let j = 0; j < samples.length && nPoles < maxPoles; j++) {
+          const sm = samples[j];
+          if (sm.dist < 5) continue;
+          const side = j % 2 ? 1 : -1;
+          const pE = sm.dn, pN = -sm.de;
+          const e = sm.e + pE * side * (half + 0.62);
+          const n = sm.n + pN * side * (half + 0.62);
+          if (isOccupied(e, n)) continue;
+          const rotY = Math.atan2(sm.dn, sm.de) + Math.PI / 2;
+          addUtilityPole(e, n, rotY);
+          nPoles++;
+        }
+      }
+    }
+    for (let i = 0; i < crossings.length && nTraffic < maxTraffic; i++) {
+      if (i % 2 === 1) continue;
+      const c = crossings[i];
+      const pE = -c.dn, pN = c.de;
+      const side = i % 4 === 0 ? 1 : -1;
+      const off = c.width * 0.5 + 0.65;
+      const e = c.e + pE * side * off - c.de * 2.4;
+      const n = c.n + pN * side * off - c.dn * 2.4;
+      if (isOccupied(e, n)) continue;
+      addTrafficSign(e, n, Math.atan2(c.dn, c.de) + Math.PI / 2, i);
+      nTraffic++;
+    }
+
+    // Merge building/sign/prop groups.
     const wallMeshes = [];
     for (const [key, entry] of wallGroups) {
-      const mesh = addMergedMesh({ get: () => entry }, key, entry.material, { castShadow: true, receiveShadow: true });
+      const mesh = addMergedMesh(entry, key, entry.material, { castShadow: true, receiveShadow: true });
       if (mesh) wallMeshes.push({ key, mesh });
     }
     for (const [key, entry] of storeGroups) {
-      const mesh = addMergedMesh({ get: () => entry }, key, entry.material, { castShadow: true, receiveShadow: true });
+      const mesh = addMergedMesh(entry, key, entry.material, { castShadow: true, receiveShadow: true });
       if (mesh) {
         ssrTargets.push(mesh);
         mesh.userData.storefront = true;
       }
     }
     for (const [key, entry] of roofGroups) {
-      addMergedMesh({ get: () => entry }, key, entry.material, { castShadow: true, receiveShadow: true });
+      addMergedMesh(entry, key, entry.material, { castShadow: true, receiveShadow: true });
     }
     for (const [key, entry] of trimGroups) {
-      addMergedMesh({ get: () => entry }, key, entry.material, { castShadow: false, receiveShadow: true });
+      addMergedMesh(entry, key, entry.material, { castShadow: false, receiveShadow: true });
     }
     for (const [key, entry] of propGroups) {
-      addMergedMesh({ get: () => entry }, key, entry.material, { castShadow: true, receiveShadow: true });
+      addMergedMesh(entry, key, entry.material, { castShadow: true, receiveShadow: true });
+    }
+    for (const [key, entry] of signGroups) {
+      addMergedMesh(entry, key, entry.material, { castShadow: false, receiveShadow: false });
     }
     for (const { key, mesh } of wallMeshes) {
-      if (key.startsWith('wall:office:')) ssrTargets.push(mesh);
+      if (key === 'wall:office' || key === 'wall:commercial') ssrTargets.push(mesh);
     }
 
     // Parks
@@ -1152,7 +2618,7 @@ export function createStreetScene({ canvas } = {}) {
         shape.closePath();
         const geom = new THREE.ShapeGeometry(shape, 1);
         geom.rotateX(-Math.PI / 2);
-        geom.translate(0, 0.035, 0);
+        geom.translate(0, 0.05, 0);
         scaleUv(geom, 1 / 5.5, 1 / 5.5);
         const tone = Math.floor(hash01(park?.id ?? ring.length) * 2);
         let entry = parkGroups.get(tone);
@@ -1185,7 +2651,7 @@ export function createStreetScene({ canvas } = {}) {
         shape.closePath();
         const geom = new THREE.ShapeGeometry(shape, 1);
         geom.rotateX(-Math.PI / 2);
-        geom.translate(0, 0.028, 0);
+        geom.translate(0, 0.04, 0);
         scaleUv(geom, 1 / 9, 1 / 9);
         waterGeoms.push(nonIndexedWithNormals(geom));
       } catch {
@@ -1203,60 +2669,9 @@ export function createStreetScene({ canvas } = {}) {
       }
     }
 
-    // Roads, sidewalks and markings
-    const roadGroups = new Map();
-    const sidewalkGeoms = [];
-    const laneYellowGeoms = [];
-    const laneWhiteGeoms = [];
-    waterMaterial = getWaterMaterial();
-    const waterwayGeoms = [];
-
-    for (const road of world.roads || []) {
-      try {
-        const pts = cleanPolyline(road?.points);
-        if (!pts) continue;
-        const type = String(road?.type || '').toLowerCase();
-        const rawWidth = Number(road?.width);
-        let width = Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : 6;
-        if (PEDESTRIAN_ROADS.has(type)) width = clamp(width, 2.5, 9);
-        else width = clamp(width, 4.5, 24);
-        const half = width / 2;
-
-        if (PEDESTRIAN_ROADS.has(type)) {
-          const geom = buildRibbonGeometry(pts, half, 0.10, 0.62, 0.56);
-          if (geom) sidewalkGeoms.push(geom);
-        } else {
-          // Sidewalk ribbon sits underneath and extends 1.5m beyond each curb.
-          const sw = buildRibbonGeometry(pts, half + 1.5, 0.065, 0.58, 0.52);
-          if (sw) sidewalkGeoms.push(sw);
-          const matKey = ROAD_MATERIAL[type] || 'minor';
-          const geom = buildRibbonGeometry(pts, half, 0.12, 0.25, 0.25);
-          if (geom) {
-            let entry = roadGroups.get(matKey);
-            if (!entry) entry = { material: getAsphaltMaterial(matKey), geometries: [] };
-            entry.geometries.push(geom);
-            roadGroups.set(matKey, entry);
-          }
-          // Centre dashed yellow line and white edge lines on wider streets.
-          if (width >= 6.4) {
-            const dash = buildDashedRibbon(pts, 0.16, 2.6, 2.8, 0.132, hash01(road?.id) * 4);
-            if (dash) laneYellowGeoms.push(dash);
-          }
-          if (width >= 10.5) {
-            for (const side of [-1, 1]) {
-              const edge = offsetPolyline(pts, side * (half - 0.55));
-              const line = edge ? buildRibbonGeometry(edge, 0.065, 0.132, 1, 1) : null;
-              if (line) laneWhiteGeoms.push(line);
-            }
-          }
-        }
-      } catch {
-        // skip malformed road
-      }
-    }
-
+    // Merge road meshes.
     for (const [key, entry] of roadGroups) {
-      const mesh = addMergedMesh({ get: () => entry }, key, entry.material, { castShadow: false, receiveShadow: true });
+      const mesh = addMergedMesh(entry, `road:${key}`, entry.material, { castShadow: false, receiveShadow: true });
       if (mesh) mesh.renderOrder = 1;
     }
     if (sidewalkGeoms.length) {
@@ -1268,12 +2683,32 @@ export function createStreetScene({ canvas } = {}) {
         worldRoot.add(mesh);
       }
     }
+    if (pedGeoms.length) {
+      const merged = mergeGeometryList(pedGeoms);
+      if (merged) {
+        const mesh = new THREE.Mesh(merged, getPedestrianMaterial());
+        mesh.receiveShadow = true;
+        mesh.name = 'pedestrian-streets';
+        worldRoot.add(mesh);
+      }
+    }
+    if (patchQuads.length) {
+      const geom = coloredGroundQuadsGeometry(patchQuads);
+      if (geom) {
+        const mesh = new THREE.Mesh(geom, getPatchMaterial());
+        mesh.receiveShadow = true;
+        mesh.name = 'road-patches';
+        mesh.renderOrder = 1;
+        worldRoot.add(mesh);
+      }
+    }
     if (laneYellowGeoms.length) {
       const merged = mergeGeometryList(laneYellowGeoms);
       if (merged) {
         const mesh = new THREE.Mesh(merged, getLaneMaterial(0xd9b34c));
         mesh.name = 'lanes-yellow';
         mesh.receiveShadow = true;
+        mesh.renderOrder = 2;
         worldRoot.add(mesh);
       }
     }
@@ -1283,21 +2718,22 @@ export function createStreetScene({ canvas } = {}) {
         const mesh = new THREE.Mesh(merged, getLaneMaterial(0xd8d6ce));
         mesh.name = 'lanes-white';
         mesh.receiveShadow = true;
+        mesh.renderOrder = 2;
         worldRoot.add(mesh);
       }
     }
 
     // Waterways as thin reflective ribbons.
+    const waterwayGeoms = [];
     for (const waterway of world.waterways || []) {
       try {
         const pts = cleanPolyline(waterway?.points);
         if (!pts) continue;
         const raw = Number(waterway?.width);
         const width = clamp(Number.isFinite(raw) && raw > 0 ? raw : 8, 1.5, 48);
-        const geom = buildRibbonGeometry(pts, width / 2, 0.026, 0.12, 0.12);
+        const geom = buildRibbonGeometry(pts, width / 2, 0.035, 0.12, 0.12);
         if (geom) {
           const g = nonIndexedWithNormals(geom);
-          // Build uv coordinates in world metres for water normal animation.
           const uv = g.getAttribute('uv');
           if (uv) {
             for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 4, uv.getY(i) * 4);
@@ -1454,7 +2890,9 @@ export function createStreetScene({ canvas } = {}) {
     materials.clear();
     textures.dispose();
     postfx.dispose();
-    scene.remove(ground, hemisphere, sun, sunTarget, fill);
+    skyGeometry.dispose();
+    skyMaterial.dispose();
+    scene.remove(ground, hemisphere, sun, sunTarget, fill, skyDome);
     sun.dispose?.();
     fill.dispose?.();
     if (envRenderTarget) envRenderTarget.dispose();

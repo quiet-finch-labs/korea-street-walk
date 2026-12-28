@@ -83,7 +83,7 @@ const AO_FRAG = /* glsl */ `
       return;
     }
     float projScale = uProj[1][1] * uFullRes.y * 0.5;
-    float radiusPx = clamp(projScale * 1.5 / max(-pos.z, 1.0), 2.0, 30.0);
+    float radiusPx = clamp(projScale * 1.9 / max(-pos.z, 1.0), 2.0, 34.0);
     float ang = hash12(gl_FragCoord.xy) * 6.2831853;
     float occ = 0.0;
     const int N = 12;
@@ -105,7 +105,7 @@ const AO_FRAG = /* glsl */ `
       float fall = 1.0 - smoothstep(0.8, 2.0, dist);
       occ += nd * fall;
     }
-    float ao = 1.0 - clamp((occ / float(N)) * 2.4, 0.0, 0.92);
+    float ao = 1.0 - clamp((occ / float(N)) * 2.95, 0.0, 0.95);
     gl_FragColor = vec4(vec3(ao), 1.0);
   }
 `;
@@ -486,7 +486,7 @@ const GRADE_FRAG = /* glsl */ `
     if (d < 0.9999) {
       float dist = max(-viewPos(vUv, d).z, 0.0);
       float haze = 1.0 - exp(-uAerialDensity * max(dist - 35.0, 0.0));
-      haze = clamp(haze, 0.0, 0.58);
+      haze = clamp(haze, 0.0, 0.48);
       float horizon = clamp(1.0 - vUv.y * 1.25, 0.0, 1.0);
       vec3 hazeColor = mix(uHazeColor, uHazeWarm, horizon * 0.55);
       // Light scattering lifts shadows toward the horizon colour.
@@ -496,10 +496,10 @@ const GRADE_FRAG = /* glsl */ `
     // Gentle linear-space cinematic grade: cool lifted shadows, warm highlights.
     color = max(color, vec3(0.0));
     float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
-    color = mix(vec3(luma), color, 1.08);
-    color = color * vec3(1.035, 1.015, 0.985);
+    color = mix(vec3(luma), color, 1.11);
+    color = color * vec3(1.045, 1.02, 0.975);
     color += vec3(0.004, 0.006, 0.011) * (1.0 - clamp(luma, 0.0, 1.0));
-    color = max(color * 1.02 - 0.004, vec3(0.0));
+    color = max(color * 1.03 - 0.006, vec3(0.0));
 
     // Subtle vignette and fine film grain.
     vec2 p = (vUv - 0.5) * vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
@@ -525,10 +525,10 @@ class GradePass extends Pass {
       uTime: { value: 0 },
       uNear: { value: 0.3 },
       uFar: { value: 2000 },
-      uAerialDensity: { value: 0.00034 },
-      uAOStrength: { value: 0.9 },
-      uHazeColor: { value: new THREE.Color(0.36, 0.47, 0.6) },
-      uHazeWarm: { value: new THREE.Color(0.74, 0.66, 0.55) },
+      uAerialDensity: { value: 0.00027 },
+      uAOStrength: { value: 1.0 },
+      uHazeColor: { value: new THREE.Color(0.33, 0.46, 0.63) },
+      uHazeWarm: { value: new THREE.Color(0.78, 0.71, 0.60) },
     });
     this.quad = makeQuad(this.material);
   }
@@ -548,7 +548,7 @@ class GradePass extends Pass {
 
 export function createPostPipeline({ renderer, scene, camera, width, height, mobile = false }) {
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 0.96;
+  renderer.toneMappingExposure = 1.0;
 
   const floatTargetsSupported =
     renderer.extensions?.has?.('EXT_color_buffer_float') ||
@@ -570,9 +570,9 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
   };
   const ssrPass = new SSRPass(ssrOptions);
   ssrPass.output = SSRPass.OUTPUT.Default;
-  ssrPass.opacity = 0.42;
-  ssrPass.maxDistance = 110;
-  ssrPass.thickness = 0.018;
+  ssrPass.opacity = 0.48;
+  ssrPass.maxDistance = 130;
+  ssrPass.thickness = 0.022;
   ssrPass.blur = true;
   ssrPass.resolutionScale = mobile ? 0.5 : 0.75;
   ssrPass.needsSwap = true;
@@ -626,7 +626,7 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
   motionBlurPass.material.uniforms.tDepth.value = depthTexture;
   composer.addPass(motionBlurPass);
 
-  const bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), mobile ? 0.07 : 0.085, 0.5, 1.0);
+  const bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), mobile ? 0.055 : 0.07, 0.46, 0.86);
   if (hdrTargetType !== THREE.HalfFloatType) {
     for (const rt of [
       bloomPass.renderTargetBright,
