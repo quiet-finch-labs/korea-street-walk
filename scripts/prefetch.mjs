@@ -1,7 +1,7 @@
 // Fetches live OpenStreetMap data for every LANDMARKS entry and writes
 // normalized world files to public/data/<id>.json.
 // Usage: node scripts/prefetch.mjs
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LANDMARKS, OVERPASS_ENDPOINTS } from '../src/config.js';
@@ -10,11 +10,17 @@ import { fetchOsmElements, normalizeOsm } from '../src/osm.js';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const outDir = path.resolve(scriptDir, '..', 'public', 'data');
 
-const ATTEMPTS = 3;
-const REQUEST_TIMEOUT_MS = 45000;
+const ATTEMPTS = 4;
+const REQUEST_TIMEOUT_MS = 60000;
+const BASE_RETRY_MS = 2500;
+const MAX_RETRY_MS = 30000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRateLimited(err) {
+  return /\b(429|504|502|503)\b|timeout|시간이 초과|rate.?limit/i.test(String(err?.message || ''));
 }
 
 async function fetchWithRetry(landmark) {
@@ -31,10 +37,23 @@ async function fetchWithRetry(landmark) {
     } catch (err) {
       lastError = err;
       console.error(`  시도 ${attempt}/${ATTEMPTS} 실패: ${err.message}`);
-      if (attempt < ATTEMPTS) await sleep(2000 * attempt);
+      if (attempt < ATTEMPTS) {
+        const limited = isRateLimited(err);
+        const delay = Math.min(
+          MAX_RETRY_MS,
+          BASE_RETRY_MS * 2 ** (attempt - 1) * (limited ? 2 : 1)
+        );
+        await sleep(delay);
+      }
     }
   }
   throw lastError;
+}
+
+async function writeJsonAtomic(file, json) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  await writeFile(tmp, `${json}\n`, 'utf8');
+  await rename(tmp, file);
 }
 
 function formatBytes(bytes) {
@@ -64,7 +83,7 @@ async function main() {
 
       const json = JSON.stringify(world);
       const file = path.join(outDir, `${landmark.id}.json`);
-      await writeFile(file, `${json}\n`, 'utf8');
+      await writeJsonAtomic(file, json);
 
       const counts = {
         id: landmark.id,

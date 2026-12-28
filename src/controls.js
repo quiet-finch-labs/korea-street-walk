@@ -400,6 +400,21 @@ export function createControls({ camera, domElement }) {
     return mode;
   }
 
+  // Read-only snapshot for navigator / minimap UI. World coordinates are
+  // (east, north) = (camera x, -camera z); yaw matches spawn/camera convention:
+  // forward = (-sin(yaw), cos(yaw)) in [east, north].
+  function getPose() {
+    return {
+      x: pose.x,
+      z: pose.z,
+      yaw: pose.yaw,
+      pitch: pose.pitch,
+      east: pose.x,
+      north: -pose.z,
+      mode,
+    };
+  }
+
   function setColliders(buildings) {
     colliders = prepareColliders(buildings);
     escaping = false;
@@ -725,6 +740,7 @@ export function createControls({ camera, domElement }) {
     update,
     setMode,
     getMode,
+    getPose,
     setColliders,
     resetPose,
     dispose,

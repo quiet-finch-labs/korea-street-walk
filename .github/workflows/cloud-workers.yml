@@ -15,6 +15,10 @@ on:
         description: JSON array of parallel fixer tasks [{id, prompt}]. Overrides single fixer when set.
         required: false
         default: ""
+      prefetch_data:
+        description: Run npm run prefetch in aggregate job to refresh bundled OSM data
+        required: false
+        default: "false"
 
 permissions:
   contents: write
@@ -220,6 +224,10 @@ jobs:
             fi
           done
           set +e
+          if [ "${{ inputs.prefetch_data }}" = "true" ]; then
+            npm run prefetch 2>&1 | tee cloud-artifacts/prefetch.log
+            echo "PREFETCH_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          fi
           npm test 2>&1 | tee cloud-artifacts/test.log
           echo "TEST_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
           npm run build 2>&1 | tee cloud-artifacts/build.log

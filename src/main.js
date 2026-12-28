@@ -113,6 +113,8 @@ async function loadPlace(req, { fromRetry = false } = {}) {
     controls.resetPose(spawn);
     sceneApi.resetTemporal?.();
     ui.setMode('walk');
+    ui.setMinimapWorld?.(world);
+    ui.updatePose?.(controls.getPose?.(), true);
 
     ui.setReady({
       name: label,
@@ -145,6 +147,7 @@ async function boot() {
   const applyResize = () => {
     if (!alive) return;
     sceneApi.resize(window.innerWidth, window.innerHeight);
+    ui?.updatePose?.(controls?.getPose?.(), true);
   };
   const scheduleResize = () => {
     if (resizeTimer) clearTimeout(resizeTimer);
@@ -223,6 +226,7 @@ async function boot() {
   });
 
   ui.hideWelcome?.();
+  ui.updatePose?.(controls.getPose?.(), true);
 
   // Kick off with the bundled Myeongdong dataset so the first view is instant and lively.
   const first = LANDMARKS.find((x) => x.id === 'myeongdong') || LANDMARKS[0];
@@ -243,11 +247,17 @@ async function boot() {
   });
 
   let last = performance.now();
+  let minimapLast = 0;
   function frame(now) {
     if (!alive) return;
     const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
     last = now;
     controls.update(dt);
+    // Feed the minimap camera pose at ~11 fps; it redraws only when the pose changes.
+    if (now - minimapLast >= 90) {
+      minimapLast = now;
+      ui?.updatePose?.(controls?.getPose?.());
+    }
     sceneApi.update?.(dt, now);
     if (typeof sceneApi.render === 'function') sceneApi.render(dt, now);
     else sceneApi.renderer.render(sceneApi.scene, sceneApi.camera);

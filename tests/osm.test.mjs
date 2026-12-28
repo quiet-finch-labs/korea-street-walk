@@ -464,7 +464,8 @@ test('normalizeOsm extracts parks, water, waterways, trees and labels', () => {
   assert.deepEqual(world.trees[1], { x: -12.5, y: 7.5 });
 
   const labelsByName = new Map(world.labels.map((l) => [l.name, l]));
-  assert.equal(world.labels.length, 6, 'duplicate 카페 and unnamed skipped');
+  assert.equal(world.labels.length, 7, 'duplicate 카페 and unnamed skipped');
+  assert.equal(labelsByName.get('공원').kind, 'park');
   assert.equal(labelsByName.get('광화문').kind, 'neighbourhood');
   assert.equal(labelsByName.get('카페').kind, 'cafe');
   assert.deepEqual({ x: labelsByName.get('카페').x, y: labelsByName.get('카페').y }, { x: 3, y: 4 });
@@ -477,9 +478,9 @@ test('normalizeOsm extracts parks, water, waterways, trees and labels', () => {
   assert.equal(labelsByName.get('편의점').y, -40);
 });
 
-test('normalizeOsm caps labels at 120 and skips empty names', () => {
+test('normalizeOsm caps labels at 400 and skips empty names', () => {
   const elements = [];
-  for (let i = 0; i < 150; i++) {
+  for (let i = 0; i < 450; i++) {
     const p = latLonAt(i * 0.1, 0);
     elements.push({
       type: 'node',
@@ -505,9 +506,88 @@ test('normalizeOsm caps labels at 120 and skips empty names', () => {
   });
 
   const world = normalizeOsm(elements, CENTER, RADIUS);
-  assert.equal(world.labels.length, 120);
-  assert.equal(new Set(world.labels.map((l) => l.name)).size, 120);
+  assert.equal(world.labels.length, 400);
+  assert.equal(new Set(world.labels.map((l) => l.name)).size, 400);
   assert.equal(world.labels.some((l) => l.name.trim() === ''), false);
+});
+
+test('normalizeOsm preserves real building names and attributes', () => {
+  const elements = [
+    {
+      type: 'way',
+      id: 700,
+      tags: {
+        building: 'commercial',
+        name: '세종문화회관',
+        'building:colour': 'White',
+        'building:material': 'stone',
+        'roof:shape': 'hipped',
+        height: '20',
+      },
+      geometry: closedRect(0, 0, 20, 20),
+    },
+    {
+      type: 'way',
+      id: 701,
+      tags: { building: 'house', 'name:ko': '한옥' },
+      geometry: closedRect(30, 0, 10, 10),
+    },
+  ];
+  const world = normalizeOsm(elements, CENTER, RADIUS);
+  const b700 = world.buildings.find((b) => b.id === 700);
+  assert.equal(b700.name, '세종문화회관');
+  assert.equal(b700.color, 'white');
+  assert.equal(b700.material, 'stone');
+  assert.equal(b700.roofShape, 'hipped');
+  assert.equal(b700.height, 20);
+  const b701 = world.buildings.find((b) => b.id === 701);
+  assert.equal(b701.name, '한옥');
+  assert.equal('color' in b701, false);
+  const label = world.labels.find((l) => l.name === '세종문화회관');
+  assert.ok(label, 'named building becomes a label');
+  assert.equal(label.kind, 'commercial');
+});
+
+test('normalizeOsm uses real road width, lanes, sidewalk and surface tags', () => {
+  const line = [
+    { ...latLonAt(-50, 0) },
+    { ...latLonAt(50, 0) },
+  ];
+  const elements = [
+    {
+      type: 'way',
+      id: 800,
+      tags: { highway: 'primary', name: '세종대로', width: '12 m', lanes: '4', sidewalk: 'both', surface: 'asphalt' },
+      geometry: line,
+    },
+    {
+      type: 'way',
+      id: 801,
+      tags: { highway: 'secondary', name: '을지로', lanes: '3' },
+      geometry: line,
+    },
+    {
+      type: 'way',
+      id: 802,
+      tags: { highway: 'residential', lanes: '12' },
+      geometry: line,
+    },
+  ];
+  const world = normalizeOsm(elements, CENTER, RADIUS);
+  const byId = new Map(world.roads.map((r) => [r.id, r]));
+  const r800 = byId.get(800);
+  assert.equal(r800.name, '세종대로');
+  assert.equal(r800.width, 12);
+  assert.equal(r800.lanes, 4);
+  assert.equal(r800.sidewalk, 'both');
+  assert.equal(r800.surface, 'asphalt');
+  const r801 = byId.get(801);
+  assert.equal(r801.width, 9.6);
+  assert.equal(r801.lanes, 3);
+  assert.equal('sidewalk' in r801, false);
+  const r802 = byId.get(802);
+  assert.equal(r802.width, 7, 'out-of-range lanes ignored, falls back to type width');
+  assert.equal('lanes' in r802, false);
 });
 
 test('createProjection roundtrip maps lat/lon to meters and back', () => {
@@ -540,6 +620,9 @@ test('buildOverpassQuery includes required bbox/around filters and geometry outp
   assert.ok(q.includes('way["waterway"'));
   assert.ok(q.includes('node["natural"="tree"]'));
   assert.ok(q.includes('node["amenity"]'));
+  assert.ok(q.includes('node["office"]'));
+  assert.ok(q.includes('node["craft"]'));
+  assert.ok(q.includes('node["leisure"]'));
   assert.ok(q.trim().endsWith('out geom;'));
 });
 

@@ -7,7 +7,10 @@ import { OVERPASS_ENDPOINTS } from './config.js';
 export const BROWSER_USER_AGENT =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-const MAX_LABELS = 120;
+const MAX_LABELS = 400;
+
+const LANE_WIDTH = 3.2;
+const MAX_TAG_WIDTH = 100;
 
 const BUILDING_KINDS = {
   apartments: 'apartments',
@@ -90,7 +93,18 @@ const PARK_LANDUSE = new Set(['grass', 'forest', 'meadow', 'recreation_ground'])
 const WATERWAY_POLYGONS = new Set(['riverbank', 'dock']);
 const WATERWAY_LINES = new Set(['river', 'stream', 'canal', 'drain']);
 const WATERWAY_WIDTHS = { river: 12, canal: 8, stream: 4, drain: 2 };
-const LABEL_KEYS = ['place', 'amenity', 'tourism', 'historic', 'shop'];
+const LABEL_KEYS = [
+  'place',
+  'amenity',
+  'tourism',
+  'historic',
+  'shop',
+  'office',
+  'craft',
+  'leisure',
+  'healthcare',
+];
+const SIDEWALK_VALUES = new Set(['both', 'left', 'right', 'no', 'none', 'separate', 'yes']);
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
@@ -107,6 +121,51 @@ function parseLength(raw) {
   if (!match) return null;
   const n = Number(match[1]);
   return Number.isFinite(n) ? n : null;
+}
+
+function cleanString(value) {
+  if (value == null) return '';
+  return String(value).trim();
+}
+
+// Real feature name from tags: name, then localized name:ko/en/ja, then any
+// non-empty name:* tag.
+function pickName(tags = {}) {
+  const direct = cleanString(tags.name);
+  if (direct) return direct;
+  for (const locale of ['ko', 'en', 'ja', 'zh']) {
+    const value = cleanString(tags[`name:${locale}`]);
+    if (value) return value;
+  }
+  for (const key of Object.keys(tags)) {
+    if (key.startsWith('name:')) {
+      const value = cleanString(tags[key]);
+      if (value) return value;
+    }
+  }
+  return '';
+}
+
+function parseLanes(raw) {
+  const value = parseLength(raw);
+  if (value == null) return null;
+  const lanes = Math.round(value);
+  if (!Number.isFinite(lanes) || lanes < 1 || lanes > 8) return null;
+  return lanes;
+}
+
+function parseRoadWidth(tags = {}, lanes) {
+  const explicit = parseLength(tags.width);
+  if (explicit != null && explicit > 0 && explicit <= MAX_TAG_WIDTH) {
+    return round(explicit);
+  }
+  if (lanes != null && lanes > 0) return round(lanes * LANE_WIDTH);
+  return null;
+}
+
+function parseSidewalk(raw) {
+  const value = cleanString(raw).toLowerCase();
+  return SIDEWALK_VALUES.has(value) ? value : null;
 }
 
 export function normalizeBuildingKind(tag) {
@@ -271,8 +330,9 @@ export function normalizeOsm(elements, center, radius) {
         trees.push({ x: round(x), y: round(y) });
       }
 
+      const nodeName = pickName(tags);
       const kind = labelKind(tags);
-      if (tags.name && kind) pushLabel(tags.name, kind, x, y);
+      if (nodeName && kind) pushLabel(nodeName, kind, x, y);
       continue;
     }
 
@@ -289,13 +349,33 @@ export function normalizeOsm(elements, center, radius) {
       if (outline) {
         const kind = normalizeBuildingKind(tags.building);
         const height = parseBuildingHeight(tags, kind);
-        buildings.push({
+        const building = {
           id: elementId(el),
           outline,
           height,
           minHeight: parseBuildingMinHeight(tags, height),
           kind,
-        });
+        };
+        const name = pickName(tags);
+        if (name) building.name = name;
+        const color = cleanString(tags['building:colour'] || tags.colour).toLowerCase();
+        if (color) building.color = color;
+        const material = cleanString(tags['building:material']).toLowerCase();
+        if (material) building.material = material;
+        const roofShape = cleanString(tags['roof:shape']).toLowerCase();
+        if (roofShape) building.roofShape = roofShape;
+        buildings.push(building);
+
+        if (name) {
+          let sx = 0;
+          let sy = 0;
+          for (const [x, y] of outline) {
+            sx += x;
+            sy += y;
+          }
+          const labelKindValue = labelKind(tags) || (kind !== 'unknown' ? kind : 'building');
+          pushLabel(name, labelKindValue, sx / outline.length, sy / outline.length);
+        }
       }
     }
 
@@ -305,13 +385,21 @@ export function normalizeOsm(elements, center, radius) {
       if (type !== 'proposed' && type !== 'construction') {
         const points = toLine(latLons, projection);
         if (points) {
-          roads.push({
+          const lanes = parseLanes(tags.lanes);
+          const taggedWidth = parseRoadWidth(tags, lanes);
+          const road = {
             id: elementId(el),
-            name: String(tags.name ?? '').trim(),
+            name: pickName(tags),
             type,
-            width: ROAD_WIDTHS[type] ?? DEFAULT_ROAD_WIDTH,
+            width: taggedWidth ?? ROAD_WIDTHS[type] ?? DEFAULT_ROAD_WIDTH,
             points,
-          });
+          };
+          if (lanes != null) road.lanes = lanes;
+          const sidewalk = parseSidewalk(tags.sidewalk);
+          if (sidewalk) road.sidewalk = sidewalk;
+          const surface = cleanString(tags.surface).toLowerCase();
+          if (surface) road.surface = surface;
+          roads.push(road);
         }
       }
     }
@@ -349,7 +437,8 @@ export function normalizeOsm(elements, center, radius) {
     }
 
     // Labels from named ways.
-    if (tags.name) {
+    const wayName = pickName(tags);
+    if (wayName) {
       const kind = labelKind(tags);
       if (kind) {
         let sx = 0;
@@ -367,7 +456,7 @@ export function normalizeOsm(elements, center, radius) {
           sy += y;
           n++;
         }
-        if (n) pushLabel(tags.name, kind, sx / n, sy / n);
+        if (n) pushLabel(wayName, kind, sx / n, sy / n);
       }
     }
   }
