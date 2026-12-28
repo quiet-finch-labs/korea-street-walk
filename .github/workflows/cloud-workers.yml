@@ -200,7 +200,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          path: patches
+          path: ${{ runner.temp }}/patches
           pattern: cloud-fix-*
 
       - name: Apply patches, test, build, commit and push
@@ -208,7 +208,8 @@ jobs:
           set -uo pipefail
           mkdir -p cloud-artifacts
           shopt -s nullglob
-          for p in $(find patches -name fix.patch | sort); do
+          PATCH_DIR="${{ runner.temp }}/patches"
+          for p in $(find "$PATCH_DIR" -name fix.patch | sort); do
             if [ -s "$p" ]; then
               echo "=== Applying $p"
               if git apply --3way "$p" 2>&1 | tee -a cloud-artifacts/aggregate.log; then
@@ -224,6 +225,10 @@ jobs:
           npm run build 2>&1 | tee cloud-artifacts/build.log
           echo "BUILD_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
           set -e
+          if [ -d patches ]; then
+            git rm -r --cached patches >/dev/null 2>&1 || true
+            if ! grep -qxF "patches/" .gitignore; then echo "patches/" >> .gitignore; fi
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if [ -n "$(git status --porcelain)" ]; then
