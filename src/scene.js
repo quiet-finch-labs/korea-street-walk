@@ -513,6 +513,67 @@ function classifyBuilding(building, ring, context, hash, cx, cy) {
   };
 }
 
+const MITER_MIN_DOT = 0.4;
+const MITER_MAX_SCALE = 2.5;
+
+// Per-vertex miter offset vectors for a polyline. Interior vertices use the
+// bisector normal scaled by 1/cos(theta/2), so offset edges stay `offset`
+// meters from each incident segment instead of shrinking at corners.
+function miterOffsets(pts, offset) {
+  const n = pts.length;
+  const out = new Array(n);
+  const segNormals = new Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    const de = pts[i + 1][0] - pts[i][0];
+    const dn = pts[i + 1][1] - pts[i][1];
+    const len = Math.hypot(de, dn);
+    segNormals[i] = len > 1e-6 ? [dn / len, -de / len] : null;
+  }
+  for (let i = 0; i < n; i++) {
+    let n0 = null;
+    let n1 = null;
+    for (let k = i - 1; k >= 0; k--) {
+      if (segNormals[k]) {
+        n0 = segNormals[k];
+        break;
+      }
+    }
+    for (let k = i; k < n - 1; k++) {
+      if (segNormals[k]) {
+        n1 = segNormals[k];
+        break;
+      }
+    }
+    if (!n0 && !n1) {
+      out[i] = [0, 0];
+      continue;
+    }
+    if (!n0) {
+      out[i] = [n1[0] * offset, n1[1] * offset];
+      continue;
+    }
+    if (!n1) {
+      out[i] = [n0[0] * offset, n0[1] * offset];
+      continue;
+    }
+    // Bisector of the two segment normals.
+    let be = n0[0] + n1[0];
+    let bn = n0[1] + n1[1];
+    const bl = Math.hypot(be, bn);
+    if (!(bl > 1e-4)) {
+      // Near-180 degree reversal: fall back to the incoming segment normal.
+      out[i] = [n0[0] * offset, n0[1] * offset];
+      continue;
+    }
+    be /= bl;
+    bn /= bl;
+    const dot = Math.max(be * n0[0] + bn * n0[1], MITER_MIN_DOT);
+    const scale = Math.min(1 / dot, MITER_MAX_SCALE);
+    out[i] = [be * offset * scale, bn * offset * scale];
+  }
+  return out;
+}
+
 function buildRibbonGeometry(points, halfWidth, y, uScale = 0.25, vScale = 0.25, startOffset = 0) {
   const pts = cleanPolyline(points);
   if (!pts) return null;
@@ -523,21 +584,14 @@ function buildRibbonGeometry(points, halfWidth, y, uScale = 0.25, vScale = 0.25,
   const left = new Array(n);
   const right = new Array(n);
   const dist = new Array(n).fill(0);
+  const leftOff = miterOffsets(pts, halfWidth);
+  const rightOff = miterOffsets(pts, -halfWidth);
 
   for (let i = 0; i < n; i++) {
     const p = pts[i];
     if (i > 0) dist[i] = dist[i - 1] + Math.hypot(p[0] - pts[i - 1][0], p[1] - pts[i - 1][1]);
-    const prev = pts[Math.max(0, i - 1)];
-    const next = pts[Math.min(n - 1, i + 1)];
-    let de = next[0] - prev[0];
-    let dn = next[1] - prev[1];
-    const len = Math.hypot(de, dn);
-    if (!(len > 1e-6)) return null;
-    de /= len; dn /= len;
-    const pE = dn;
-    const pN = -de;
-    left[i] = [p[0] + pE * halfWidth, p[1] + pN * halfWidth];
-    right[i] = [p[0] - pE * halfWidth, p[1] - pN * halfWidth];
+    left[i] = [p[0] + leftOff[i][0], p[1] + leftOff[i][1]];
+    right[i] = [p[0] + rightOff[i][0], p[1] + rightOff[i][1]];
   }
 
   for (let i = 0; i < n - 1; i++) {
@@ -568,19 +622,38 @@ function buildRibbonGeometry(points, halfWidth, y, uScale = 0.25, vScale = 0.25,
 function offsetPolyline(points, offset) {
   const pts = cleanPolyline(points);
   if (!pts) return null;
+  const offs = miterOffsets(pts, offset);
   const out = [];
   for (let i = 0; i < pts.length; i++) {
     const p = pts[i];
-    const prev = pts[Math.max(0, i - 1)];
-    const next = pts[Math.min(pts.length - 1, i + 1)];
-    let de = next[0] - prev[0];
-    let dn = next[1] - prev[1];
-    const len = Math.hypot(de, dn);
-    if (!(len > 1e-6)) continue;
-    de /= len; dn /= len;
-    out.push([p[0] + dn * offset, p[1] - de * offset]);
+    out.push([p[0] + offs[i][0], p[1] + offs[i][1]]);
   }
   return out.length >= 2 ? out : null;
+}
+
+function polylineStartDistance(pts, point) {
+  let total = 0;
+  let best = Infinity;
+  let bestDist = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len2 = dx * dx + dy * dy;
+    if (len2 < 1e-12) continue;
+    const len = Math.sqrt(len2);
+    const t = clamp(((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / len2, 0, 1);
+    const x = a[0] + dx * t;
+    const y = a[1] + dy * t;
+    const d = Math.hypot(point[0] - x, point[1] - y);
+    if (d < best) {
+      best = d;
+      bestDist = total + len * t;
+    }
+    total += len;
+  }
+  return bestDist;
 }
 
 function buildDashedRibbon(points, width, dashLen, gapLen, y, phase = 0) {
@@ -684,11 +757,6 @@ function buildCurbEdgeGeometry(edgePoints, y0, y1, sideSign) {
   geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
   geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   return geom;
-}
-
-function buildCurbGeometry(points, halfWidth, y0, y1, sideSign) {
-  const edgePts = offsetPolyline(points, sideSign * halfWidth);
-  return edgePts ? buildCurbEdgeGeometry(edgePts, y0, y1, sideSign) : null;
 }
 
 function pointToSegment(px, py, ax, ay, bx, by) {
@@ -1069,11 +1137,23 @@ export function createStreetScene({ canvas } = {}) {
 
   let worldLabelTexture = null;
   let worldLabelMaterial = null;
+  let envMapTexture = null;
+
+  // Assigns the PMREM environment directly to PBR materials so each material's
+  // envMapIntensity is honored. (Using scene.environment makes the renderer
+  // overwrite every material's envMapIntensity with scene.environmentIntensity.)
+  function applyEnvMapToMaterial(mat) {
+    if (!envMapTexture || !mat || !mat.isMeshStandardMaterial) return;
+    if (mat.envMap === envMapTexture) return;
+    mat.envMap = envMapTexture;
+    mat.needsUpdate = true;
+  }
 
   // Shared material factory (PBR standard materials with albedo, normal and ORM maps).
   function material(key, create) {
     if (!materials.has(key)) {
       const mat = create();
+      applyEnvMapToMaterial(mat);
       materials.set(key, mat);
     }
     return materials.get(key);
@@ -1580,8 +1660,23 @@ export function createStreetScene({ canvas } = {}) {
         tex.colorSpace = THREE.LinearSRGBColorSpace;
         envTexture = tex;
         envRenderTarget = pmrem.fromEquirectangular(tex);
-        scene.environment = envRenderTarget.texture;
-        scene.environmentIntensity = 0.8;
+        envMapTexture = envRenderTarget.texture;
+        // The source equirectangular texture is only needed to build the PMREM
+        // target; release it (and don't keep scene.environment, which would
+        // override per-material envMapIntensity).
+        tex.dispose();
+        envTexture = null;
+        scene.environment = null;
+        for (const mat of materials.values()) applyEnvMapToMaterial(mat);
+        if (worldLabelMaterial) applyEnvMapToMaterial(worldLabelMaterial);
+        scene.traverse((node) => {
+          const mat = node.material;
+          if (Array.isArray(mat)) {
+            for (const m of mat) applyEnvMapToMaterial(m);
+          } else {
+            applyEnvMapToMaterial(mat);
+          }
+        });
       } catch (err) {
         if (!disposed) console.warn('HDRI setup failed', err);
         tex.dispose();
@@ -2026,18 +2121,24 @@ export function createStreetScene({ canvas } = {}) {
       );
 
       if (bandTop > 0) {
-        // First-floor Korean shop signboards (one per shop bay).
+        // First-floor Korean shop signboards (one per shop bay). Atlas cells are
+        // 2:1, so size each quad as 2*signH wide (centered in its bay) to keep
+        // the artwork unstretched.
         const bayLen = edgeLen / bays;
         const signH = clamp(bandTop * (0.26 + r(`sh${iEdge}`) * 0.06), 0.78, 1.25);
         const signTop = bandTop - 0.17;
-        const signBottom = Math.max(0.42, signTop - signH);
         for (let k = 0; k < bays; k++) {
           const skipRoll = r(`sg${iEdge}:${k}`);
           const useLabel = !labelSignPlaced && k === 0 && labelCell !== undefined && context.labelAtlas && worldLabelMaterial;
           if (!useLabel && skipRoll > signDensity) continue;
           const margin = bayLen * 0.06;
-          const t0 = (k * bayLen + margin) / edgeLen;
-          const t1 = ((k + 1) * bayLen - margin) / edgeLen;
+          const fitW = Math.max(0.2, bayLen - 2 * margin);
+          const hFit = Math.min(signH, fitW / 2, Math.max(0.1, signTop - 0.42));
+          const signW = hFit * 2;
+          const wOff = (bayLen - signW) / 2;
+          const t0 = (k * bayLen + wOff) / edgeLen;
+          const t1 = (k * bayLen + wOff + signW) / edgeLen;
+          const signBottom = signTop - hFit;
           if (useLabel) {
             labelSignPlaced = true;
             const cell = atlasCellUv(
@@ -2064,17 +2165,23 @@ export function createStreetScene({ canvas } = {}) {
             r(`s2${iEdge}`) < secondSignChance) {
           const segs = Math.max(1, Math.round(edgeLen / 3.7));
           const segLen = edgeLen / segs;
+          const margin = segLen * 0.05;
+          const fitW = Math.max(0.2, segLen - 2 * margin);
           const y1 = Math.min(height - 0.55, bandTop + 1.0);
-          const h2 = clamp(0.68 + r(`s2h${iEdge}`) * 0.28, 0.58, 0.98);
+          const h2 = Math.min(
+            clamp(0.68 + r(`s2h${iEdge}`) * 0.28, 0.58, 0.98),
+            fitW / 2,
+          );
           const y0 = y1 - h2;
+          const signW = h2 * 2;
+          const wOff = (segLen - signW) / 2;
           const atlas = textures.signs.horizontal;
           const total = atlas.cols * atlas.rows;
           if (y1 - y0 > 0.4) {
             for (let k = 0; k < segs; k++) {
               if (r(`s2k${iEdge}:${k}`) > 0.74) continue;
-              const margin = segLen * 0.05;
-              const t0 = (k * segLen + margin) / edgeLen;
-              const t1 = ((k + 1) * segLen - margin) / edgeLen;
+              const t0 = (k * segLen + wOff) / edgeLen;
+              const t1 = (k * segLen + wOff + signW) / edgeLen;
               const idx = Math.floor(r(`s2c${iEdge}:${k}`) * total) % total;
               const cell = atlasCellUv(atlas, atlas.cols, atlas.rows, idx);
               pushSignQuad(
@@ -2104,15 +2211,18 @@ export function createStreetScene({ canvas } = {}) {
           const outE = nx;
           const outN = -nz;
           const vy0 = bandTop + 0.95 + r(`vsy${iEdge}`) * 1.25;
-          const vh = clamp(1.9 + r(`vsh${iEdge}`) * 0.9, 1.6, 3.0);
+          const vh = clamp(1.7 + r(`vsh${iEdge}`) * 0.8, 1.6, 2.6);
           const vy1 = Math.min(height - 0.2, vy0 + vh);
-          if (vy1 - vy0 > 1.2) {
+          const signHgt = vy1 - vy0;
+          if (signHgt > 1.2) {
             const atlas = textures.signs.vertical;
             const total = atlas.cols * atlas.rows;
             const idx = Math.floor(r(`vsc${iEdge}`) * total) % total;
             const cell = atlasCellUv(atlas, atlas.cols, atlas.rows, idx);
+            // Vertical cells are 1:2 (w:h); match the world aspect.
+            const protrude = signHgt / 2;
             const geom = makeVerticalSignGeometry(
-              mE, mN, outE, outN, vy0, vy1, cell, 0.68 + r(`vsw${iEdge}`) * 0.28,
+              mE, mN, outE, outN, vy0, vy1, cell, protrude,
             );
             pushPlainGeometry(signGroups, 'sign:v', signVMat, geom);
           }
@@ -2424,6 +2534,7 @@ export function createStreetScene({ canvas } = {}) {
               emissiveIntensity: 0.3,
               envMapIntensity: 0.55,
             });
+            applyEnvMapToMaterial(worldLabelMaterial);
             for (const a of assignments) {
               const idx = textIndex.get(a.name);
               if (idx !== undefined && idx < atlas.count) labelByBuilding.set(a.ei, idx);
@@ -2507,8 +2618,12 @@ export function createStreetScene({ canvas } = {}) {
         if (width >= 6.4) {
           const safeLane = (e, n) => !nearRoad(e, n, ri, 1.0, false);
           const laneRuns = clipPolylineRuns(pts, safeLane, 2.0);
+          const basePhase = hash01(id) * 4;
+          const lanePts = cleanPolyline(pts);
           for (const run of laneRuns) {
-            const dash = buildDashedRibbon(run, 0.16, 2.6, 2.8, laneY, hash01(id) * 4);
+            // Keep the dash pattern continuous across clipped runs.
+            const phase = basePhase + (lanePts ? polylineStartDistance(lanePts, run[0]) : 0);
+            const dash = buildDashedRibbon(run, 0.16, 2.6, 2.8, laneY, phase);
             if (dash) laneYellowGeoms.push(dash);
           }
         }
@@ -2745,7 +2860,8 @@ export function createStreetScene({ canvas } = {}) {
     const maxTraffic = isMobile ? 20 : 48;
     let nLamps = 0, nPoles = 0, nBollards = 0, nPlanters = 0, nBins = 0, nTraffic = 0;
 
-    for (const info of roadInfos) {
+    for (let ri = 0; ri < roadInfos.length; ri++) {
+      const info = roadInfos[ri];
       const { pts, width, half, ped, matKey, type, id } = info;
       if (ped) {
         if (type === 'pedestrian' && width >= 3.0 && nBollards < maxBollards) {
@@ -2757,7 +2873,7 @@ export function createStreetScene({ canvas } = {}) {
               const pE = sm.dn, pN = -sm.de;
               const e = sm.e + pE * side * (half - 0.35);
               const n = sm.n + pN * side * (half - 0.35);
-              if (isOccupied(e, n)) continue;
+              if (isOccupied(e, n) || nearRoad(e, n, ri, 0.45, true)) continue;
               addBollard(e, n, hash01(`${id}:by:${j}`) > 0.72);
               nBollards++;
             }
@@ -2774,7 +2890,7 @@ export function createStreetScene({ canvas } = {}) {
             const off = Math.max(0.65, half - 0.85);
             const e = sm.e + pE * side * off;
             const n = sm.n + pN * side * off;
-            if (isOccupied(e, n)) continue;
+            if (isOccupied(e, n) || nearRoad(e, n, ri, 0.6, true)) continue;
             const roll = hash01(`${id}:pfr:${j}`);
             if (roll < 0.5 && nPlanters < maxPlanters && width >= 3.4) {
               addPlanter(e, n, hash01(`${id}:pl:${j}`));
@@ -2798,13 +2914,13 @@ export function createStreetScene({ canvas } = {}) {
           const pE = sm.dn, pN = -sm.de;
           const e = sm.e + pE * side * (half + 0.55);
           const n = sm.n + pN * side * (half + 0.55);
-          if (isOccupied(e, n)) continue;
+          if (isOccupied(e, n) || nearRoad(e, n, ri, 0.45, true)) continue;
           addLamp(e, n, -side * pE, -side * pN);
           nLamps++;
           if (hash01(`${id}:bin:${j}`) > 0.78 && nBins < maxBins) {
             const be = sm.e + pE * side * (half + 1.15);
             const bn = sm.n + pN * side * (half + 1.15);
-            if (!isOccupied(be, bn)) {
+            if (!isOccupied(be, bn) && !nearRoad(be, bn, ri, 0.45, true)) {
               addBin(be, bn, j);
               nBins++;
             }
@@ -2821,7 +2937,7 @@ export function createStreetScene({ canvas } = {}) {
           const pE = sm.dn, pN = -sm.de;
           const e = sm.e + pE * side * (half + 0.62);
           const n = sm.n + pN * side * (half + 0.62);
-          if (isOccupied(e, n)) continue;
+          if (isOccupied(e, n) || nearRoad(e, n, ri, 0.45, true)) continue;
           const rotY = Math.atan2(sm.dn, sm.de) + Math.PI / 2;
           addUtilityPole(e, n, rotY);
           nPoles++;
@@ -2836,7 +2952,7 @@ export function createStreetScene({ canvas } = {}) {
       const off = c.width * 0.5 + 0.65;
       const e = c.e + pE * side * off - c.de * 2.4;
       const n = c.n + pN * side * off - c.dn * 2.4;
-      if (isOccupied(e, n)) continue;
+      if (isOccupied(e, n) || nearRoad(e, n, -1, 0.12, true)) continue;
       addTrafficSign(e, n, Math.atan2(c.dn, c.de) + Math.PI / 2, i);
       nTraffic++;
     }
@@ -3199,6 +3315,7 @@ export function createStreetScene({ canvas } = {}) {
     sun.dispose?.();
     fill.dispose?.();
     if (envRenderTarget) envRenderTarget.dispose();
+    envMapTexture = null;
     if (envTexture) envTexture.dispose();
     disposePmrem();
     renderer.dispose();

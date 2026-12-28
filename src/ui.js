@@ -53,7 +53,7 @@ const TEMPLATE = `
             spellcheck="false"
             enterkeyhint="search"
           />
-          <button class="search-submit" id="search-submit" type="submit" aria-label="검색">
+          <button class="search-submit" id="search-submit" type="submit" aria-label="찾기">
             <span class="search-submit-label">찾기</span>
             <span class="btn-spinner" aria-hidden="true"></span>
           </button>
@@ -186,7 +186,7 @@ const TEMPLATE = `
     </section>
   </div>
 
-  <div class="loading-overlay" id="loading-overlay" role="status" aria-live="polite" aria-atomic="true" aria-hidden="false">
+  <div class="loading-overlay" id="loading-overlay" role="status" aria-live="polite" aria-atomic="true" aria-hidden="false" tabindex="-1">
     <div class="loading-card">
       <div class="loader" aria-hidden="true"></div>
       <p class="loading-eyebrow">Korea Street Walk</p>
@@ -353,6 +353,7 @@ export function initUI(options = {}) {
   const cardById = new Map();
   let mode = 'walk';
   let searchSeq = 0;
+  let searchBusy = false;
   let locating = false;
   let sheetCollapsed = false;
   let lastFocus = null;
@@ -397,15 +398,17 @@ export function initUI(options = {}) {
   function restoreFocusAfterLoad() {
     const target = pendingFocus;
     pendingFocus = null;
-    if (!target) return;
-
-    if (target.kind === 'landmark') {
-      const card = cardById.get(String(target.id));
-      if (canReceiveFocus(card) && focusElement(card)) return;
-    } else if (target.kind === 'search') {
-      if (canReceiveFocus(searchInput) && focusElement(searchInput)) return;
-    } else if (target.kind === 'element') {
-      if (canReceiveFocus(target.el) && focusElement(target.el)) return;
+    if (target) {
+      if (target.kind === 'landmark') {
+        const card = cardById.get(String(target.id));
+        if (canReceiveFocus(card) && focusElement(card)) return;
+      } else if (target.kind === 'search') {
+        if (canReceiveFocus(searchInput) && focusElement(searchInput)) return;
+      } else if (target.kind === 'element') {
+        if (canReceiveFocus(target.el) && focusElement(target.el)) return;
+      }
+    } else if (!loadingOverlay.contains(document.activeElement)) {
+      return;
     }
 
     // Removed search results / collapsed sheets leave no visible panel target;
@@ -489,11 +492,15 @@ export function initUI(options = {}) {
   /* ------------------------------- search ------------------------------ */
 
   function setSearchBusy(busy) {
-    searchSubmit.disabled = busy;
-    searchSubmit.classList.toggle('is-busy', busy);
-    searchSubmit.setAttribute('aria-busy', busy ? 'true' : 'false');
-    searchSubmit.setAttribute('aria-label', busy ? '검색 중' : '검색');
-    searchInput.setAttribute('aria-busy', busy ? 'true' : 'false');
+    searchBusy = Boolean(busy);
+    // Keep the submit button focusable so keyboard/screen-reader focus is not
+    // dropped to <body> mid-search; the submit handler guards re-entry instead.
+    searchSubmit.disabled = false;
+    searchSubmit.setAttribute('aria-disabled', searchBusy ? 'true' : 'false');
+    searchSubmit.classList.toggle('is-busy', searchBusy);
+    searchSubmit.setAttribute('aria-busy', searchBusy ? 'true' : 'false');
+    searchSubmit.setAttribute('aria-label', '찾기');
+    searchInput.setAttribute('aria-busy', searchBusy ? 'true' : 'false');
   }
 
   function showSearchPending() {
@@ -569,6 +576,7 @@ export function initUI(options = {}) {
 
   searchForm.addEventListener('submit', async (event) => {
     event.preventDefault();
+    if (searchBusy) return;
     const query = searchInput.value.trim();
     if (!query) {
       toast('검색어를 입력해 주세요.');
@@ -592,12 +600,16 @@ export function initUI(options = {}) {
     }
   });
 
-  searchInput.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !searchResults.hidden) {
-      event.preventDefault();
-      clearSearchResults();
-    }
-  });
+  function handleSearchEscape(event) {
+    if (event.key !== 'Escape' || searchResults.hidden) return;
+    event.preventDefault();
+    const focusWasInResults = searchResults.contains(document.activeElement);
+    clearSearchResults();
+    if (focusWasInResults) focusElement(searchInput);
+  }
+
+  searchForm.addEventListener('keydown', handleSearchEscape);
+  searchResults.addEventListener('keydown', handleSearchEscape);
 
   searchInput.addEventListener('search', () => {
     if (searchInput.value.trim() === '' && !searchResults.hidden) {
@@ -688,11 +700,16 @@ export function initUI(options = {}) {
       captureFocusForLoad();
       if (typeof message === 'string' && message.trim()) loadingMsg.textContent = message;
       errorBox.hidden = true;
+      loadingOverlay.classList.remove('is-hidden');
+      loadingOverlay.setAttribute('aria-hidden', 'false');
+      syncBackgroundInert();
+      focusElement(loadingOverlay);
+    } else {
+      loadingOverlay.classList.add('is-hidden');
+      syncBackgroundInert();
+      restoreFocusAfterLoad();
+      loadingOverlay.setAttribute('aria-hidden', 'true');
     }
-    loadingOverlay.classList.toggle('is-hidden', !on);
-    loadingOverlay.setAttribute('aria-hidden', on ? 'false' : 'true');
-    syncBackgroundInert();
-    if (!on) restoreFocusAfterLoad();
   }
 
   function setReady(info) {
@@ -704,6 +721,9 @@ export function initUI(options = {}) {
     infoBuildings.textContent = Number.isFinite(buildings) ? buildings.toLocaleString('ko-KR') : '0';
     infoRoads.textContent = Number.isFinite(roads) ? roads.toLocaleString('ko-KR') : '0';
     infoSource.textContent = info.source ? String(info.source) : 'OpenStreetMap';
+    // After any successful load (including retry after a mobile error), tuck the
+    // sheet away so it no longer covers the canvas or touch joystick.
+    collapseSheetIfMobile();
   }
 
   function showError(message) {
@@ -831,6 +851,13 @@ export function initUI(options = {}) {
   welcomeBackdrop.addEventListener('click', (event) => {
     if (event.target === welcomeBackdrop) hideWelcome();
   });
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || welcomeBackdrop.hidden) return;
+      event.preventDefault();
+      hideWelcome();
+    });
+  }
   welcomeBackdrop.addEventListener('keydown', (event) => {
     if (welcomeBackdrop.hidden) return;
     if (event.key === 'Escape') {
@@ -866,7 +893,6 @@ export function initUI(options = {}) {
   setSheetCollapsed(isMobileLayout());
   setActiveLandmark(null);
   showWelcome();
-
   return {
     setStatus,
     setLoading,

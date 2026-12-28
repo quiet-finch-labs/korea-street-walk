@@ -28,6 +28,12 @@ function cancelSearch() {
   }
 }
 
+function parseCoord(value) {
+  if (value == null) return NaN;
+  if (typeof value === 'string' && value.trim() === '') return NaN;
+  return Number(value);
+}
+
 async function searchPlaces(query, signal) {
   const q = query.trim();
   if (!q) return [];
@@ -40,16 +46,23 @@ async function searchPlaces(query, signal) {
   const res = await fetch(url, { headers: { Accept: 'application/json' }, signal });
   if (!res.ok) throw new Error('장소 검색 서버가 응답하지 않아요.');
   const rows = await res.json();
-  return rows.map((r) => {
-    const parts = String(r.display_name || '').split(',').map((s) => s.trim());
-    const name = r.name || parts[0] || q;
-    return {
-      name,
-      lat: Number(r.lat),
-      lon: Number(r.lon),
-      displayName: parts.slice(0, 4).join(', '),
-    };
-  });
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .map((row) => {
+      if (!row || typeof row !== 'object') return null;
+      const lat = parseCoord(row.lat);
+      const lon = parseCoord(row.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+      const parts = String(row.display_name || '').split(',').map((s) => s.trim());
+      const name = row.name || parts[0] || q;
+      return {
+        name,
+        lat,
+        lon,
+        displayName: parts.slice(0, 4).join(', '),
+      };
+    })
+    .filter(Boolean);
 }
 
 function labelFor(req) {
@@ -188,7 +201,13 @@ async function boot() {
       }
     },
     onPickResult: (result) => {
-      loadPlace({ kind: 'coord', lat: result.lat, lon: result.lon, name: result.name, radius: DEFAULT_RADIUS });
+      const lat = parseCoord(result && result.lat);
+      const lon = parseCoord(result && result.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        ui.toast('검색 결과 위치를 확인하지 못했어요. 다시 검색해 주세요.');
+        return;
+      }
+      loadPlace({ kind: 'coord', lat, lon, name: result.name, radius: DEFAULT_RADIUS });
     },
     onCoord: (lat, lon) => {
       loadPlace({ kind: 'coord', lat, lon, name: '내 주변', radius: DEFAULT_RADIUS });

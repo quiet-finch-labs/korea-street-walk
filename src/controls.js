@@ -66,11 +66,86 @@ function keyEntry(event) {
   return null;
 }
 
+const INTERACTIVE_SELECTOR = [
+  'input',
+  'textarea',
+  'select',
+  'button',
+  'a',
+  'summary',
+  'label',
+  '[role="button"]',
+  '[role="link"]',
+  '[role="textbox"]',
+  '[role="searchbox"]',
+  '[role="combobox"]',
+  '[role="menuitem"]',
+  '[role="tab"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="switch"]',
+  '[contenteditable]:not([contenteditable="false"])',
+].join(', ');
+
+const INTERACTIVE_TAGS = new Set([
+  'INPUT',
+  'TEXTAREA',
+  'SELECT',
+  'BUTTON',
+  'A',
+  'SUMMARY',
+  'LABEL',
+]);
+
+const INTERACTIVE_ROLES = /^(?:button|link|textbox|searchbox|combobox|menuitem|tab|checkbox|radio|switch)$/i;
+
 function isEditableTarget(target) {
   if (!target || typeof target !== 'object') return false;
   if (target.isContentEditable === true) return true;
   const tag = typeof target.tagName === 'string' ? target.tagName.toUpperCase() : '';
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  if (INTERACTIVE_TAGS.has(tag)) return true;
+  if (typeof target.closest === 'function') {
+    try {
+      if (target.closest(INTERACTIVE_SELECTOR)) return true;
+      if (target.closest('#ui')) return true;
+    } catch {
+      // Ignore selector failures on synthetic or detached targets.
+    }
+  }
+  if (typeof target.getAttribute === 'function') {
+    try {
+      const role = target.getAttribute('role');
+      if (typeof role === 'string' && INTERACTIVE_ROLES.test(role)) return true;
+    } catch {
+      // Ignore attribute read failures.
+    }
+  }
+  return false;
+}
+
+function isWelcomeModalOpen() {
+  if (typeof document === 'undefined') return false;
+  try {
+    const backdrop = document.getElementById('welcome-backdrop');
+    if (backdrop && !backdrop.hidden) return true;
+    const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+    if (dialog && !dialog.hidden) {
+      if (typeof dialog.closest !== 'function' || !dialog.closest('[hidden]')) return true;
+    }
+  } catch {
+    // Ignore DOM lookup failures.
+  }
+  return false;
+}
+
+function focusTargetForEvent(event) {
+  const target = event && event.target;
+  if (target && typeof target === 'object' &&
+      (target.nodeType === 1 || typeof target.closest === 'function')) {
+    return target;
+  }
+  if (typeof document !== 'undefined' && document.activeElement) return document.activeElement;
+  return target;
 }
 
 function distSqPointSegment(px, py, ax, ay, bx, by) {
@@ -437,8 +512,12 @@ export function createControls({ camera, domElement }) {
   }
 
   function onKeyDown(event) {
-    if (disposed) return;
-    if (isEditableTarget(event.target)) return;
+    if (disposed || !event) return;
+    if (event.isComposing) return;
+    // Game keys must not hijack focused UI controls, editable fields, interactive
+    // elements, or the welcome dialog; Escape and other non-game keys pass through.
+    if (isEditableTarget(focusTargetForEvent(event))) return;
+    if (isWelcomeModalOpen()) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     const entry = keyEntry(event);
     if (!entry) return;

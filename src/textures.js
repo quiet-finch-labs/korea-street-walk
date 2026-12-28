@@ -1966,6 +1966,28 @@ function signSpecForIndex(i, vertical, overrideWord = null) {
   };
 }
 
+const SIGN_PAD = 6;
+
+// Sign / label atlas guard band: each cell is drawn inset by `pad` pixels and
+// the inner board edges are replicated outward over the pad. Adjacent cells are
+// no longer contiguous board artwork, so bilinear filtering and mipmaps at the
+// cell boundary only see the same cell's edge colors instead of its neighbor.
+function padSignCellEdges(ctx, canvas, x, y, w, h, pad) {
+  const ix = x + pad;
+  const iy = y + pad;
+  const iw = w - pad * 2;
+  const ih = h - pad * 2;
+  // Sides first, then corners, replicating the inset board's edge texels.
+  ctx.drawImage(canvas, ix, iy, 1, ih, x, iy, pad, ih);
+  ctx.drawImage(canvas, ix + iw - 1, iy, 1, ih, ix + iw, iy, pad, ih);
+  ctx.drawImage(canvas, ix, iy, iw, 1, ix, y, iw, pad);
+  ctx.drawImage(canvas, ix, iy + ih - 1, iw, 1, ix, iy + ih, iw, pad);
+  ctx.drawImage(canvas, ix, iy, 1, 1, x, y, pad, pad);
+  ctx.drawImage(canvas, ix + iw - 1, iy, 1, 1, ix + iw, y, pad, pad);
+  ctx.drawImage(canvas, ix, iy + ih - 1, 1, 1, x, iy + ih, pad, pad);
+  ctx.drawImage(canvas, ix + iw - 1, iy + ih - 1, 1, 1, ix + iw, iy + ih, pad, pad);
+}
+
 function createGenericSignAtlas(vertical, cols, rows) {
   const cw = vertical ? 128 : 256;
   const ch = vertical ? 256 : 128;
@@ -1975,8 +1997,11 @@ function createGenericSignAtlas(vertical, cols, rows) {
   for (let i = 0; i < count; i++) {
     const col = i % cols;
     const row = Math.floor(i / cols);
+    const x = col * cw;
+    const y = row * ch;
     const spec = signSpecForIndex(i, vertical);
-    drawSignBoard(ctx, col * cw, row * ch, cw, ch, spec, vertical);
+    drawSignBoard(ctx, x + SIGN_PAD, y + SIGN_PAD, cw - SIGN_PAD * 2, ch - SIGN_PAD * 2, spec, vertical);
+    padSignCellEdges(ctx, canvas, x, y, cw, ch, SIGN_PAD);
   }
   return canvas;
 }
@@ -1993,10 +2018,13 @@ export function createLabelSignAtlas(renderer, texts) {
   for (let i = 0; i < list.length; i++) {
     const col = i % LABEL_COLS;
     const row = Math.floor(i / LABEL_COLS);
+    const x = col * cw;
+    const y = row * ch;
     const spec = signSpecForIndex(i + 11, false, list[i]);
     // Keep secondary subline neutral for real POI names: "OPEN" or none.
     spec.sub = i % 5 === 0 ? 'OPEN' : '';
-    drawSignBoard(ctx, col * cw, row * ch, cw, ch, spec, false);
+    drawSignBoard(ctx, x + SIGN_PAD, y + SIGN_PAD, cw - SIGN_PAD * 2, ch - SIGN_PAD * 2, spec, false);
+    padSignCellEdges(ctx, canvas, x, y, cw, ch, SIGN_PAD);
   }
   const texture = makeTexture(canvas, renderer, { srgb: true, repeat: false });
   return { texture, cols: LABEL_COLS, rows: LABEL_ROWS, count: list.length };

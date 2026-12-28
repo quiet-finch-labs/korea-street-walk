@@ -331,13 +331,20 @@ class TaaPass extends Pass {
     u.tDiffuse.value = readBuffer.texture;
     u.tPrev.value = this.rtHistory.texture;
     u.uSkipHistory.value = this.historyValid ? 0 : 1;
-    const target = this.renderToScreen ? null : writeBuffer;
-    renderQuad(renderer, this.quad, target);
-    if (!this.renderToScreen) {
+    if (this.renderToScreen) {
+      // Render into writeBuffer first so history can be updated even when the
+      // pass is the final screen output (the history buffer is never the screen).
+      renderQuad(renderer, this.quad, writeBuffer);
       this.copyMaterial.uniforms.tDiffuse.value = writeBuffer.texture;
       renderQuad(renderer, this.copyQuad, this.rtHistory);
       this.historyValid = true;
+      renderQuad(renderer, this.copyQuad, null);
+      return;
     }
+    renderQuad(renderer, this.quad, writeBuffer);
+    this.copyMaterial.uniforms.tDiffuse.value = writeBuffer.texture;
+    renderQuad(renderer, this.copyQuad, this.rtHistory);
+    this.historyValid = true;
   }
   dispose() {
     this.rtHistory.dispose();
@@ -639,13 +646,30 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
   // UnsignedByteType: 8-bit intermediates necessarily clip linear HDR values,
   // which is unavoidable without float render target support.
   const ssrResultType = hdrTargetType === THREE.HalfFloatType ? THREE.HalfFloatType : THREE.UnsignedByteType;
-  for (const rt of [
+  const ssrResultTargets = [
     ssrPass.ssrRenderTarget,
     ssrPass.blurRenderTarget,
     ssrPass.blurRenderTarget2,
-    ssrPass.prevRenderTarget,
-  ]) {
+  ];
+  // prevRenderTarget is only written/read when bouncing is enabled.
+  if (ssrPass.bouncing && ssrPass.prevRenderTarget) {
+    ssrResultTargets.push(ssrPass.prevRenderTarget);
+  }
+  for (const rt of ssrResultTargets) {
     if (rt?.texture) rt.texture.type = ssrResultType;
+  }
+
+  // SSR renders at a reduced resolution and its final composite samples these
+  // textures at full resolution. Nearest filtering there produces blocky
+  // upsampled reflections, so use linear filtering on the low-res SSR/blur
+  // targets (the full-res beauty/normal/metalness targets stay nearest so
+  // depth-correlated lookups remain exact).
+  for (const rt of ssrResultTargets) {
+    const tex = rt?.texture;
+    if (!tex) continue;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
   }
 
   if (hdrTargetType !== THREE.HalfFloatType) {
@@ -660,24 +684,33 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
   }
 
   // Guard SSR blur against zero alpha and make the SSR shader write a defined
-  // value for non-hit pixels so stale clears cannot leak across frames.
+  // value for non-hit pixels so stale clears cannot leak across frames. If an
+  // upstream shader layout changes and a patch cannot be applied, fail safe
+  // instead of compiling/sampling a shader with undefined behavior.
+  let ssrBlurPatchOk = true;
   for (const mat of [ssrPass.blurMaterial, ssrPass.blurMaterial2]) {
     if (!mat || typeof mat.fragmentShader !== 'string') continue;
     const patched = mat.fragmentShader.replace(/\/\s*a\s*;/g, '/ max(a, 1e-4);');
     if (patched === mat.fragmentShader) {
-      console.warn('postfx: SSR blur shader alpha guard pattern not found; skipping patch');
+      console.warn('postfx: SSR blur shader alpha guard pattern not found; disabling SSR blur');
+      ssrBlurPatchOk = false;
     } else {
       mat.fragmentShader = patched;
       mat.needsUpdate = true;
     }
   }
+  if (!ssrBlurPatchOk) ssrPass.blur = false;
+
   if (ssrPass.ssrMaterial && typeof ssrPass.ssrMaterial.fragmentShader === 'string') {
     const patched = ssrPass.ssrMaterial.fragmentShader.replace(
       'void main(){',
       'void main(){ gl_FragColor = vec4(0.0);',
     );
     if (patched === ssrPass.ssrMaterial.fragmentShader) {
-      console.warn('postfx: SSR shader main guard pattern not found; skipping patch');
+      // Keep the pass enabled (it renders the scene beauty target) but drop the
+      // reflection contribution so unguarded output cannot corrupt the frame.
+      console.warn('postfx: SSR shader main guard pattern not found; disabling SSR reflections');
+      ssrPass.opacity = 0;
     } else {
       ssrPass.ssrMaterial.fragmentShader = patched;
       ssrPass.ssrMaterial.needsUpdate = true;
