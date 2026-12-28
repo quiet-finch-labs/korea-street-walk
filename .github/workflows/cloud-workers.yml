@@ -135,6 +135,7 @@ jobs:
   finalize:
     needs: [worker]
     if: ${{ success() && inputs.branch != 'main' }}
+    continue-on-error: true
     runs-on: ubuntu-latest
     permissions:
       contents: write
