@@ -1,0 +1,11 @@
+Claude Code doesn't recognize the model "deepseek/deepseek-v4.1-flash-eco", so it assumes a context window of 1m tokens. Update Claude Code, or see https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id to set the window.
+[claude-code:unrecognized_model] {"model":"deepseek/deepseek-v4.1-flash-eco","query_source":"sdk"}
+Implemented all five fixes within the allowed files:
+
+- **Touch joystick (#1):** `src/controls.js` now adds `is-docked-right` to `.walk-joystick` for coarse/touch layouts wider than 720px, including on resize. `src/style.css` docks it bottom-right and repositions touch hints/toasts so they don't overlap the joystick or panel; ≤720px behavior remains unchanged.
+- **Welcome focus (#2):** `src/ui.js` now focuses the welcome dialog synchronously on open (removed delayed `requestAnimationFrame` path) while initial-load auto-hide via `ui.hideWelcome?.()` remains intact. Escape/backdrop/trap behavior preserved.
+- **Focus restore (#3):** Added focus-target tracking/restoration in `src/ui.js` for landmark selection, search result selection, geolocation, and retry; focus safely returns to a visible target or falls back through panel/map/status with `tabindex="-1"`. Error focus remains on the retry button. Exposed `restoreFocus` and called it from `src/main.js` after successful loads, with a microtask fallback that skips error states.
+- **Error messages (#4):** `src/main.js` now shows only the Korean user-facing error `'지도 서버에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.'`; technical details stay in `console.error`.
+- **Coarse pointer accessibility (#5):** `src/style.css` now forces `#search-input` to 16px for all `pointer: coarse` widths and raises sheet toggle, help, search submit, location, mode, welcome close, error retry, and result items toward ≥44px, with mobile collapsed sheet height adjusted to fit.
+
+Verified with `node --check` on changed JS, `npm test` (26/26 pass), and `npx vite build --outDir /tmp/vite-check --emptyOutDir`. Only `src/ui.js`, `src/main.js`, `src/style.css`, and `src/controls.js` were modified.

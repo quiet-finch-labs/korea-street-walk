@@ -1,0 +1,21 @@
+Claude Code doesn't recognize the model "deepseek/deepseek-v4.1-flash-eco", so it assumes a context window of 1m tokens. Update Claude Code, or see https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id to set the window.
+[claude-code:unrecognized_model] {"model":"deepseek/deepseek-v4.1-flash-eco","query_source":"sdk"}
+Implemented all requested post-processing fixes in `src/postfx.js`:
+
+- **P1-1 mobile/VRAM**:
+  - Composer ping-pong targets now use `depthBuffer:false, stencilBuffer:false`.
+  - TAA history target uses `depthBuffer:false, stencilBuffer:false`.
+  - SSR quad-only targets (`ssrRenderTarget`, blur targets, `prevRenderTarget`) use no depth/stencil.
+  - SSR normal/metalness targets are resized to match `resolutionScale` (and re-synced after resizes / `SSRPass.setSize`), while beauty/depth stay full-res.
+  - Motion blur pass is disabled on mobile.
+- **P1-2 SSR HDR intermediates**: SSR result/blur/accumulation targets upgraded to `HalfFloatType` when float/half-float color buffers are supported; safe fallback retained otherwise.
+- **P2-1 TAA far/sky history**: Removed the far/sky history skip. Far pixels reproject via the finite far plane and blend history clamped to the 3×3 neighborhood, with static-UV clamped fallback for degenerate projections.
+- **P2-3 TAA clamp**: Unified HDR clamp to `TAA_MAX_HDR = 64.0` for current and history samples; NaN/Inf sanitization retained.
+- **P2-6/P2-7/P2-8**:
+  - Reused a hoisted `THREE.Color` temporary in the render loop.
+  - SSR `cameraNear`/`cameraFar` (SSR + depth render material) update every frame.
+  - Shader patches now verify patterns, warn when absent, and only set `needsUpdate` when actually patched.
+  - `setSSRSelects` avoids forcing shader recompiles when `SELECTIVE` is unchanged.
+- **P2-5 fallback**: Preserved safe 8-bit fallback path with explicit comments; no additional linear HDR clipping introduced beyond the unavoidable renderability fallback.
+
+Pass order remains SSR → AO → TAA → MotionBlur → Bloom → Grade → Output. `node --check src/postfx.js` passed and `npm test` reports 26/26 passing.
