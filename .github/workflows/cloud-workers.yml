@@ -8,7 +8,11 @@ on:
         required: true
         default: aaa-render
       instructions:
-        description: Fixer instructions (empty skips the fixer job)
+        description: Single fixer instructions (empty skips the single fixer)
+        required: false
+        default: ""
+      fix_tasks:
+        description: JSON array of parallel fixer tasks [{id, prompt}]. Overrides single fixer when set.
         required: false
         default: ""
 
@@ -20,7 +24,7 @@ jobs:
   fix:
     runs-on: ubuntu-latest
     timeout-minutes: 360
-    if: ${{ inputs.instructions != '' }}
+    if: ${{ inputs.instructions != '' && inputs.fix_tasks == '' }}
     permissions:
       contents: write
     steps:
@@ -99,9 +103,154 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+
+  fixers:
+    name: fixer / ${{ matrix.id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    if: ${{ inputs.fix_tasks != '' }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include: ${{ fromJSON(inputs.fix_tasks) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Korean fonts
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
+
+      - name: Install Claude Code CLI
+        run: npm install --global @anthropic-ai/claude-code
+
+      - name: Run parallel fixer
+        env:
+          ANTHROPIC_BASE_URL: https://apis.opengateway.ai
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENGATEWAY_API_KEY }}
+          ANTHROPIC_MODEL: deepseek/deepseek-v4.1-flash-eco
+          ANTHROPIC_SMALL_FAST_MODEL: deepseek/deepseek-v4.1-flash-eco
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+          FIX_INSTRUCTIONS: ${{ matrix.prompt }}
+        run: |
+          set -o pipefail
+          mkdir -p cloud-artifacts
+          claude -p "$FIX_INSTRUCTIONS" --dangerously-skip-permissions --output-format text 2>&1 | tee cloud-artifacts/fixer-log.txt || true
+
+      - name: Test after parallel fixer
+        run: |
+          set +e
+          npm test 2>&1 | tee cloud-artifacts/fixer-test.log
+          exit 0
+
+      - name: Export patch excluding docs/artifacts
+        run: |
+          git add -A -- . ':(exclude)docs' ':(exclude)cloud-artifacts'
+          if git diff --cached --quiet; then
+            : > cloud-artifacts/fix.patch
+            echo "No code changes from ${{ matrix.id }}"
+          else
+            git diff --cached --binary > cloud-artifacts/fix.patch
+            git diff --cached --name-only | tee cloud-artifacts/changed-files.txt
+          fi
+          git reset -q
+
+      - name: Upload parallel fixer patch
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-fix-${{ matrix.id }}
+          path: cloud-artifacts
+          retention-days: 7
+          if-no-files-found: warn
+
+  aggregate:
+    needs: [fixers]
+    if: ${{ always() && inputs.fix_tasks != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.CLOUD_PUSH_TOKEN }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: patches
+          pattern: cloud-fix-*
+
+      - name: Apply patches, test, build, commit and push
+        run: |
+          set -uo pipefail
+          mkdir -p cloud-artifacts
+          shopt -s nullglob
+          for p in $(find patches -name fix.patch | sort); do
+            if [ -s "$p" ]; then
+              echo "=== Applying $p"
+              if git apply --3way "$p" 2>&1 | tee -a cloud-artifacts/aggregate.log; then
+                echo "applied: $p" | tee -a cloud-artifacts/aggregate.log
+              else
+                echo "PATCH FAILED: $p" | tee -a cloud-artifacts/aggregate.log
+              fi
+            fi
+          done
+          set +e
+          npm test 2>&1 | tee cloud-artifacts/test.log
+          echo "TEST_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          npm run build 2>&1 | tee cloud-artifacts/build.log
+          echo "BUILD_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git commit -m "cloud parallel fixers: apply realism fixes (run ${GITHUB_RUN_ID})"
+            git push origin "HEAD:${{ inputs.branch }}"
+          else
+            echo "No changes to commit"
+          fi
+          {
+            echo "test-exit: ${TEST_EXIT:-unknown}"
+            echo "build-exit: ${BUILD_EXIT:-unknown}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload aggregate artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-aggregate
+          path: cloud-artifacts
+          retention-days: 7
+          if-no-files-found: warn
+
   worker:
-    needs: [fix]
-    if: ${{ !cancelled() && needs.fix.result != 'failure' }}
+    name: worker / ${{ matrix.id }}
+    needs: [fix, fixers, aggregate]
+    if: ${{ !cancelled() && needs.fix.result != 'failure' && needs.fixers.result != 'failure' && needs.aggregate.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
