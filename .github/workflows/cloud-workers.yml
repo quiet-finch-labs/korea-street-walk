@@ -373,7 +373,7 @@ jobs:
 
   finalize:
     needs: [worker]
-    if: ${{ success() && inputs.branch != 'main' }}
+    if: ${{ always() && needs.worker.result == 'success' && inputs.branch != 'main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
