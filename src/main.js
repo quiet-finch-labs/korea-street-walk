@@ -122,7 +122,7 @@ async function loadPlace(req, { fromRetry = false } = {}) {
   }
 }
 
-function boot() {
+async function boot() {
   sceneApi = createStreetScene({ canvas });
   controls = createControls({ camera: sceneApi.camera, domElement: canvas });
   controls.setMode('walk');
@@ -195,6 +195,8 @@ function boot() {
 
   // Kick off with the bundled Myeongdong dataset so the first view is instant and lively.
   const first = LANDMARKS.find((x) => x.id === 'myeongdong') || LANDMARKS[0];
+  try { await sceneApi.ready; } catch { /* HDRI fallback already applied */ }
+  if (!alive) return;
   loadPlace({
     kind: 'landmark',
     id: first.id,
@@ -211,7 +213,8 @@ function boot() {
     last = now;
     controls.update(dt);
     sceneApi.update?.(dt, now);
-    sceneApi.renderer.render(sceneApi.scene, sceneApi.camera);
+    if (typeof sceneApi.render === 'function') sceneApi.render(dt, now);
+    else sceneApi.renderer.render(sceneApi.scene, sceneApi.camera);
     rafId = requestAnimationFrame(frame);
   }
   rafId = requestAnimationFrame(frame);

@@ -1,0 +1,172 @@
+name: cloud-workers
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch to verify
+        required: true
+        default: aaa-render
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include:
+          - id: test-build
+            visual: false
+            prompt: |
+              You are the cloud worker "test-build" for quiet-finch-labs/korea-street-walk.
+              Work in the checked-out repository. Run `npm test` and `npm run build` from the repo root.
+              Verify: the test suite passes (26 tests), build succeeds, and docs/index.html, docs/assets, docs/data and docs/hdri exist.
+              If anything fails, diagnose the exact error from logs. Do NOT edit repository files. Do NOT commit or push.
+              Write a concise Korean report (under 40 lines) to cloud-artifacts/report.md with commands, results, and any failing details.
+          - id: desktop-visual
+            visual: true
+            prompt: |
+              You are the cloud worker "desktop-visual" for quiet-finch-labs/korea-street-walk.
+              Python Playwright and Chromium are installed and docs/ is already built.
+              Run `python3 scripts/cloud-qa.py desktop` from the repo root. This extracts the previous docs from git commit 15d8b2d, serves both builds, captures same-position before/after screenshots at 1440x900 and computes pixel-diff metrics.
+              Then read cloud-artifacts/qa-desktop.json and list cloud-artifacts/screenshots with file sizes.
+              Report the mean_abs_diff, changed_pixels_pct and page errors for each scene, and state whether the visual difference is substantial. Include any failure details.
+              Do NOT edit repository files, commit, or push. Write your report to cloud-artifacts/report.md.
+          - id: phone-visual
+            visual: true
+            prompt: |
+              You are the cloud worker "phone-visual" for quiet-finch-labs/korea-street-walk.
+              Python Playwright and Chromium are installed and docs/ is already built.
+              Run `python3 scripts/cloud-qa.py phone` from the repo root. It compares the previous build (git commit 15d8b2d) and the current build at a 390x844 phone viewport with same-position screenshots and computes pixel-diff metrics.
+              Read cloud-artifacts/qa-phone.json and inspect the screenshot files' sizes/dimensions. Report the diff metrics and page errors, and whether a phone viewer would clearly see the change.
+              Do NOT edit repository files, commit, or push. Write your report to cloud-artifacts/report.md.
+          - id: gameplay-smoke
+            visual: true
+            prompt: |
+              You are the cloud worker "gameplay-smoke" for quiet-finch-labs/korea-street-walk.
+              Python Playwright and Chromium are installed and docs/ is already built.
+              Run `python3 scripts/cloud-qa.py smoke` from the repo root. It checks page load, canvas size, quick-pick navigation to Haeundae, orbit/walk mode toggles, WASD movement smoke and Nominatim search (network may be slow).
+              Read cloud-artifacts/qa-smoke.json. Report every field, especially page_errors, search_ok and whether gameplay UI still works after the rendering upgrade.
+              Do NOT edit repository files, commit, or push. Write your report to cloud-artifacts/report.md.
+          - id: review-postfx
+            visual: false
+            prompt: |
+              You are the cloud worker "review-postfx" for quiet-finch-labs/korea-street-walk.
+              Read src/postfx.js and the render wiring in src/scene.js and src/main.js. Look only for real defects: TAA reprojection/depth handling, velocity motion blur math, AO depth/normal reconstruction, SSR depth/resize handling, pass order, jitter restore, memory leaks, NaN/black-frame risks, and mobile performance hazards.
+              Do NOT edit files. Write a prioritized Korean report (max 12 findings with file:line and concrete fixes) to cloud-artifacts/report.md.
+          - id: review-scene
+            visual: false
+            prompt: |
+              You are the cloud worker "review-scene" for quiet-finch-labs/korea-street-walk.
+              Read src/scene.js, src/textures.js, src/osm.js and src/main.js. Look only for real defects: PBR material/texture misuse, building wall UV orientation/normal issues, road/sidewalk/lane geometry, shadow map follow/caching bugs, disposals, swallowed catches, data/source attribution and performance-heavy loops.
+              Do NOT edit files. Write a prioritized Korean report (max 12 findings with file:line and concrete fixes) to cloud-artifacts/report.md.
+          - id: data-integrity
+            visual: false
+            prompt: |
+              You are the cloud worker "data-integrity" for quiet-finch-labs/korea-street-walk.
+              Run a Python/node check without editing files: all 7 bundled files in public/data and docs/data must exist and parse, each must have buildings/roads arrays and sane counts; public/hdri/sky.hdr must exist and be larger than 1MB; CREDITS.txt must exist; docs/.nojekyll must exist; package-lock.json must be present.
+              Also compare public/data and docs/data counts. Write a concise Korean report with the actual numbers/checks to cloud-artifacts/report.md. Do NOT edit files.
+          - id: ui-accessibility
+            visual: true
+            prompt: |
+              You are the cloud worker "ui-accessibility" for quiet-finch-labs/korea-street-walk.
+              Review index.html, src/ui.js and src/style.css for accessibility/mobile blockers, then use the installed Python Playwright to load docs/ served by `python3 -m http.server` (pick a free port) at 390x844 mobile viewport and 1280x800 desktop, check the mobile sheet toggle, search input label, mode button aria-pressed, error/loading overlays, and console/page errors. Do NOT edit repository files.
+              Write a concise Korean report with checks and concrete findings to cloud-artifacts/report.md.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build site
+        run: npm run build
+
+      - uses: actions/setup-python@v5
+        if: matrix.visual
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright
+        if: matrix.visual
+        run: |
+          python -m pip install --upgrade pip
+          pip install playwright pillow
+          python -m playwright install --with-deps chromium
+
+      - name: Install Claude Code CLI
+        run: npm install --global @anthropic-ai/claude-code
+
+      - name: Run cloud worker
+        env:
+          ANTHROPIC_BASE_URL: https://apis.opengateway.ai
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENGATEWAY_API_KEY }}
+          ANTHROPIC_MODEL: deepseek/deepseek-v4.1-flash-eco
+          ANTHROPIC_SMALL_FAST_MODEL: deepseek/deepseek-v4.1-flash-eco
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+          TASK_PROMPT: ${{ matrix.prompt }}
+        run: |
+          set -o pipefail
+          mkdir -p cloud-artifacts
+          claude -p "$TASK_PROMPT" --dangerously-skip-permissions --output-format text 2>&1 | tee cloud-artifacts/worker-log.txt
+
+      - name: Upload worker artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-${{ matrix.id }}
+          path: cloud-artifacts
+          retention-days: 7
+          if-no-files-found: warn
+
+  finalize:
+    needs: [worker]
+    if: ${{ success() && inputs.branch != 'main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: reports
+          pattern: cloud-*
+
+      - name: Open pull request with worker reports
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          {
+            echo "# AAA 렌더링 파이프라인 업그레이드: 클라우드 병렬 작업자 리포트"
+            echo
+            find reports -type f \( -name 'report.md' -o -name 'worker-log.txt' \) | sort | while read -r f; do
+              echo "## ${f}"
+              echo '```'
+              head -c 6000 "$f"
+              echo
+              echo '```'
+              echo
+            done
+          } > pr-body.md
+          existing=$(gh pr list --head "$BRANCH" --base main --json number --jq '.[0].number' || true)
+          if [ -n "$existing" ]; then
+            echo "PR #$existing already exists"
+            gh pr comment "$existing" --body-file pr-body.md || true
+          else
+            gh pr create --base main --head "$BRANCH" --title "AAA 렌더링 파이프라인 업그레이드 (클라우드 병렬 검증)" --body-file pr-body.md
+          fi
