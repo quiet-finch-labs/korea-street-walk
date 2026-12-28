@@ -759,6 +759,8 @@ export function createStreetScene({ canvas } = {}) {
   let cssHeight = 1;
   let renderWidth = 1;
   let renderHeight = 1;
+  let pixelRatio = 0;
+  let hasSized = false;
   const baseScale = isMobile ? 0.8 : 1.0;
   let renderScale = baseScale;
   const minScale = isMobile ? 0.55 : 0.7;
@@ -782,23 +784,39 @@ export function createStreetScene({ canvas } = {}) {
 
   function resize(w, h) {
     if (disposed) return;
-    cssWidth = Math.max(1, Math.floor(Number(w) || 1));
-    cssHeight = Math.max(1, Math.floor(Number(h) || 1));
-    const dpr = Math.min(globalThis.devicePixelRatio || 1, isMobile ? 1.5 : 2);
-    renderer.setPixelRatio(dpr);
-    renderer.setSize(cssWidth, cssHeight, false);
-    camera.aspect = cssWidth / cssHeight;
-    camera.updateProjectionMatrix();
+    const nextCssWidth = Math.max(1, Math.floor(Number(w) || 1));
+    const nextCssHeight = Math.max(1, Math.floor(Number(h) || 1));
+    const nextPixelRatio = Math.min(globalThis.devicePixelRatio || 1, isMobile ? 1.5 : 2);
     const maxWidth = 1920;
-    let rw = cssWidth * dpr * renderScale;
-    let rh = cssHeight * dpr * renderScale;
+    let rw = nextCssWidth * nextPixelRatio * renderScale;
+    let rh = nextCssHeight * nextPixelRatio * renderScale;
     if (rw > maxWidth) {
       const k = maxWidth / rw;
       rw *= k;
       rh *= k;
     }
-    renderWidth = Math.max(2, Math.round(rw));
-    renderHeight = Math.max(2, Math.round(rh));
+    const nextRenderWidth = Math.max(2, Math.round(rw));
+    const nextRenderHeight = Math.max(2, Math.round(rh));
+    if (
+      hasSized &&
+      nextCssWidth === cssWidth &&
+      nextCssHeight === cssHeight &&
+      nextPixelRatio === pixelRatio &&
+      nextRenderWidth === renderWidth &&
+      nextRenderHeight === renderHeight
+    ) {
+      return;
+    }
+    cssWidth = nextCssWidth;
+    cssHeight = nextCssHeight;
+    pixelRatio = nextPixelRatio;
+    renderWidth = nextRenderWidth;
+    renderHeight = nextRenderHeight;
+    hasSized = true;
+    renderer.setPixelRatio(pixelRatio);
+    renderer.setSize(cssWidth, cssHeight, false);
+    camera.aspect = cssWidth / cssHeight;
+    camera.updateProjectionMatrix();
     postfx.resize(renderWidth, renderHeight);
     shadowIfNeeded();
   }
@@ -1417,11 +1435,16 @@ export function createStreetScene({ canvas } = {}) {
     renderer.dispose();
   }
 
+  function resetTemporal() {
+    postfx.reset();
+  }
+
   return {
     renderer,
     scene,
     camera,
     resize,
+    resetTemporal,
     setWorld,
     clearWorld,
     update,

@@ -663,7 +663,7 @@ export function initUI(options = {}) {
       document.getElementById('scene'),
       panel,
       hintBar,
-      document.getElementById('place-chip'),
+      root.querySelector('.place-chip'),
     ];
     for (const node of nodes) {
       if (!node || !('inert' in node)) continue;
