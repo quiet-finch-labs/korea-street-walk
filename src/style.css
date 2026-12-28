@@ -1614,7 +1614,7 @@ button {
   .panel {
     top: auto;
     right: 10px;
-    bottom: 10px;
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
     left: 10px;
     width: auto;
     max-width: none;
@@ -1740,7 +1740,7 @@ button {
   }
 
   .place-chip {
-    top: 12px;
+    top: calc(12px + env(safe-area-inset-top, 0px));
     right: 12px;
     gap: 7px;
     padding: 6px 11px 6px 8px;
@@ -1873,6 +1873,22 @@ button {
   .walk-joystick {
     left: 16px !important;
     bottom: calc(86px + env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  /* Touch devices: keep only the drag hint so the bar stays clear of the joystick. */
+  #ui[data-touch="true"] .hint-item[data-hint="walk"],
+  #ui[data-touch="true"] .hint-item[data-hint="run"],
+  #ui[data-touch="true"] .hint-item[data-hint="zoom"] {
+    display: none;
+  }
+
+  #ui[data-touch="true"] .hint-bar {
+    left: calc(50% + 68px);
+    max-width: calc(100vw - 164px);
+  }
+
+  #ui[data-touch="true"].is-sheet-collapsed .hint-bar {
+    bottom: calc(86px + env(safe-area-inset-bottom, 0px));
   }
 }
 

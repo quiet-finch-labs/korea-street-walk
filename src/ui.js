@@ -116,7 +116,7 @@ const TEMPLATE = `
     </div>
   </aside>
 
-  <div class="place-chip" aria-label="지금 걷는 곳">
+  <div class="place-chip" role="group" aria-label="지금 걷는 곳">
     <span class="place-chip-pin" aria-hidden="true">
       <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" focusable="false">
         <path d="M10 2.6 15.2 10 10 17.4 4.8 10 10 2.6Z" />
@@ -133,7 +133,7 @@ const TEMPLATE = `
     <span class="hint-item" data-hint="walk"><kbd>WASD</kbd><span>이동</span></span>
     <span class="hint-item"><kbd>드래그</kbd><span id="hint-drag-label">둘러보기</span></span>
     <span class="hint-item" data-hint="run"><kbd>Shift</kbd><span>빠르게</span></span>
-    <span class="hint-item"><kbd>휠</kbd><span>확대·축소</span></span>
+    <span class="hint-item" data-hint="zoom"><kbd>휠</kbd><span>확대·축소</span></span>
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -270,6 +270,12 @@ export function initUI(options = {}) {
 
   const root = document.getElementById('ui') || mountRoot();
   root.replaceChildren(parseFragment(TEMPLATE));
+  const isTouchDevice =
+    (typeof window !== 'undefined' &&
+      (('ontouchstart' in window) ||
+        (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0) ||
+        (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches)));
+  if (isTouchDevice) root.dataset.touch = 'true';
 
   const panel = root.querySelector('#panel');
   const panelBody = root.querySelector('#panel-body');
@@ -301,6 +307,7 @@ export function initUI(options = {}) {
   const errorRetry = root.querySelector('#error-retry');
 
   const placeChipName = root.querySelector('#place-chip-name');
+  const placeChip = root.querySelector('.place-chip');
   const hintBar = root.querySelector('#hint-bar');
   const dragHintLabel = root.querySelector('#hint-drag-label');
   const toastEl = root.querySelector('#toast');
@@ -588,6 +595,7 @@ export function initUI(options = {}) {
     }
     loadingOverlay.classList.toggle('is-hidden', !on);
     loadingOverlay.setAttribute('aria-hidden', on ? 'false' : 'true');
+    syncBackgroundInert();
   }
 
   function setReady(info) {
@@ -604,6 +612,7 @@ export function initUI(options = {}) {
   function showError(message) {
     loadingOverlay.classList.add('is-hidden');
     loadingOverlay.setAttribute('aria-hidden', 'true');
+    syncBackgroundInert();
     errorMsg.textContent =
       message == null || message === ''
         ? '알 수 없는 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.'
@@ -658,17 +667,37 @@ export function initUI(options = {}) {
 
   /* -------------------------------- welcome ---------------------------- */
 
-  function setWelcomeBackgroundInert(inert) {
+  const backgroundAriaPrev = new Map();
+
+  function setBackgroundInert(inert) {
     const nodes = [
       document.getElementById('scene'),
       panel,
       hintBar,
-      root.querySelector('.place-chip'),
+      placeChip,
     ];
     for (const node of nodes) {
-      if (!node || !('inert' in node)) continue;
-      node.inert = inert;
+      if (!node) continue;
+      if ('inert' in node) node.inert = inert;
+      if (inert) {
+        if (!backgroundAriaPrev.has(node)) {
+          backgroundAriaPrev.set(node, node.getAttribute('aria-hidden'));
+        }
+        node.setAttribute('aria-hidden', 'true');
+      } else if (backgroundAriaPrev.has(node)) {
+        const prev = backgroundAriaPrev.get(node);
+        backgroundAriaPrev.delete(node);
+        if (prev === null) node.removeAttribute('aria-hidden');
+        else node.setAttribute('aria-hidden', prev);
+      }
     }
+  }
+
+  function syncBackgroundInert() {
+    const loadingVisible =
+      !loadingOverlay.classList.contains('is-hidden') &&
+      loadingOverlay.getAttribute('aria-hidden') !== 'true';
+    setBackgroundInert(loadingVisible || !welcomeBackdrop.hidden);
   }
 
   function showWelcome() {
@@ -681,7 +710,7 @@ export function initUI(options = {}) {
         ? document.activeElement
         : null;
     welcomeBackdrop.hidden = false;
-    setWelcomeBackgroundInert(true);
+    syncBackgroundInert();
     window.requestAnimationFrame(() => {
       if (!welcomeBackdrop.hidden) welcomeStart.focus({ preventScroll: true });
     });
@@ -690,7 +719,7 @@ export function initUI(options = {}) {
   function hideWelcome() {
     if (welcomeBackdrop.hidden) return;
     welcomeBackdrop.hidden = true;
-    setWelcomeBackgroundInert(false);
+    syncBackgroundInert();
     if (lastFocus && document.contains(lastFocus) && typeof lastFocus.focus === 'function') {
       lastFocus.focus({ preventScroll: true });
     }

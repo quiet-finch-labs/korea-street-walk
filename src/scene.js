@@ -708,6 +708,16 @@ export function createStreetScene({ canvas } = {}) {
       resolveReady();
     }
   };
+  let pmremDisposed = false;
+  const disposePmrem = () => {
+    if (pmremDisposed) return;
+    pmremDisposed = true;
+    try {
+      pmrem.dispose();
+    } catch {
+      // Ignore disposal errors during teardown/fallback.
+    }
+  };
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileEquirectangularShader();
   const hdriUrl = new URL('hdri/sky.hdr', document.baseURI).href;
@@ -716,6 +726,7 @@ export function createStreetScene({ canvas } = {}) {
     (tex) => {
       if (disposed) {
         tex.dispose();
+        disposePmrem();
         finishReady();
         return;
       }
@@ -733,19 +744,20 @@ export function createStreetScene({ canvas } = {}) {
         console.warn('HDRI setup failed', err);
         scene.background = new THREE.Color(0xb9d0e2);
       } finally {
-        pmrem.dispose();
+        disposePmrem();
         finishReady();
       }
     },
     undefined,
     (err) => {
       if (disposed) {
+        disposePmrem();
         finishReady();
         return;
       }
       console.warn('HDRI load failed', err);
       scene.background = new THREE.Color(0xb9d0e2);
-      pmrem.dispose();
+      disposePmrem();
       finishReady();
     },
   );
@@ -1050,15 +1062,28 @@ export function createStreetScene({ canvas } = {}) {
         const e = cxN + Math.cos(angle) * rad * Math.sqrt(area) * 0.5;
         const n = cyN + Math.sin(angle) * rad * Math.sqrt(area) * 0.5;
         if (!pointInPolygon(e, n, ring)) continue;
-        if (!pointInPolygon(e + w, n, ring) && !pointInPolygon(e - w, n, ring)) {
-          // too large to be sure it fits; shrink
-          const w2 = w * 0.55, d2 = d * 0.55;
-          const box = makeBoxGeometry(e, n, upperTop + 0.15, w2, ph, d2);
-          const entry = propGroups.get('props');
-          if (entry) entry.geometries.push(box);
-          else propGroups.set('props', { material: propMat, geometries: [box] });
-        } else {
-          const box = makeBoxGeometry(e, n, upperTop + 0.15, w, ph, d);
+        // Require the center, all four corners and the edge midpoints to stay
+        // inside the roof footprint so props never protrude over roof edges.
+        const fitsFootprint = (bw, bd) => {
+          const hw = bw / 2;
+          const hd = bd / 2;
+          const pts = [
+            [e, n],
+            [e - hw, n - hd], [e + hw, n - hd], [e + hw, n + hd], [e - hw, n + hd],
+            [e - hw, n], [e + hw, n], [e, n - hd], [e, n + hd],
+          ];
+          for (const [pe, pn] of pts) {
+            if (!pointInPolygon(pe, pn, ring)) return false;
+          }
+          return true;
+        };
+        let box = null;
+        if (fitsFootprint(w, d)) {
+          box = makeBoxGeometry(e, n, upperTop + 0.15, w, ph, d);
+        } else if (fitsFootprint(w * 0.55, d * 0.55)) {
+          box = makeBoxGeometry(e, n, upperTop + 0.15, w * 0.55, ph, d * 0.55);
+        }
+        if (box) {
           const entry = propGroups.get('props');
           if (entry) entry.geometries.push(box);
           else propGroups.set('props', { material: propMat, geometries: [box] });
@@ -1172,6 +1197,7 @@ export function createStreetScene({ canvas } = {}) {
       if (merged) {
         const mesh = new THREE.Mesh(merged, waterMaterial);
         mesh.name = 'water';
+        mesh.receiveShadow = true;
         worldRoot.add(mesh);
         ssrTargets.push(mesh);
       }
@@ -1287,6 +1313,7 @@ export function createStreetScene({ canvas } = {}) {
       if (merged) {
         const mesh = new THREE.Mesh(merged, waterMaterial);
         mesh.name = 'waterways';
+        mesh.receiveShadow = true;
         worldRoot.add(mesh);
         ssrTargets.push(mesh);
       }
@@ -1432,6 +1459,7 @@ export function createStreetScene({ canvas } = {}) {
     fill.dispose?.();
     if (envRenderTarget) envRenderTarget.dispose();
     if (envTexture) envTexture.dispose();
+    disposePmrem();
     renderer.dispose();
   }
 

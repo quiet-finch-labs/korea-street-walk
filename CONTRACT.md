@@ -33,7 +33,7 @@ Static Vite + three.js site. All visuals/dialogues are Korean.
 - World XY `[east, north]` maps to three `(x = east, y = up, z = -north)`.
 - Ground at y=0. Buildings are custom extruded walls with bay/floor UVs and merged by material; roads, sidewalks, lane lines, parks, water, trees and rooftop props use PBR materials from src/textures.js.
 - HDRI sky (public/hdri/sky.hdr) drives PMREM image-based lighting and background; `ready` resolves after the HDRI load or fallback.
-- Rendering goes through src/postfx.js: selective SSR -> half-res AO -> TAA -> subtle bloom -> aerial perspective/grade/vignette/grain -> velocity motion blur -> ACES OutputPass.
+- Rendering goes through src/postfx.js: selective SSR -> half-res AO -> TAA -> velocity motion blur -> subtle bloom -> aerial perspective/grade/vignette/grain -> ACES OutputPass.
 - `resize` sets renderer DPR and internal render scale; adaptive scaling lowers renderScale when average frame time exceeds 34 ms.
 - camera starts at origin eye level (1.7m); controls do movement. `render()` owns jittered projection and composer rendering.
 

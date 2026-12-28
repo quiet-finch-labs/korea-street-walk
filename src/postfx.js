@@ -189,8 +189,9 @@ const TAA_FRAG = /* glsl */ `
   uniform sampler2D tPrev;
   uniform vec2 uResolution;
   uniform mat4 uCurrInvViewProj;
-  uniform mat4 uCurrViewProj;
   uniform mat4 uPrevViewProj;
+  uniform mat4 uCurrViewProjUnjittered;
+  uniform mat4 uPrevViewProjUnjittered;
   uniform float uSkipHistory;
   uniform float uBaseWeight;
 
@@ -215,23 +216,31 @@ const TAA_FRAG = /* glsl */ `
       gl_FragColor = vec4(cur, 1.0);
       return;
     }
+    // Depth was rasterized with this frame's jittered projection, so reconstruct
+    // the world position through the jittered inverse current VP.
     vec3 world = worldFromDepth(vUv, d);
-    vec4 prevClip = uPrevViewProj * vec4(world, 1.0);
-    if (!(prevClip.w > 0.0)) {
+    // History was rasterized with the previous frame's jittered projection, so
+    // project with the previous frame's jittered VP to match its texel grid.
+    vec4 prevHistClip = uPrevViewProj * vec4(world, 1.0);
+    if (!(prevHistClip.w > 0.0)) {
       gl_FragColor = vec4(cur, 1.0);
       return;
     }
-    vec2 prevUv = prevClip.xy / prevClip.w * 0.5 + 0.5;
+    vec2 prevUv = prevHistClip.xy / prevHistClip.w * 0.5 + 0.5;
     if (!(prevUv.x >= 0.001 && prevUv.x <= 0.999 && prevUv.y >= 0.001 && prevUv.y <= 0.999)) {
       gl_FragColor = vec4(cur, 1.0);
       return;
     }
-    vec4 currClip = uCurrViewProj * vec4(world, 1.0);
-    if (!(currClip.w > 0.0)) {
+    // Motion vectors use unjittered matrices on both frames so sub-pixel jitter
+    // is not mistaken for camera motion.
+    vec4 currMotionClip = uCurrViewProjUnjittered * vec4(world, 1.0);
+    vec4 prevMotionClip = uPrevViewProjUnjittered * vec4(world, 1.0);
+    if (!(currMotionClip.w > 0.0) || !(prevMotionClip.w > 0.0)) {
       gl_FragColor = vec4(cur, 1.0);
       return;
     }
-    vec2 currUv = currClip.xy / currClip.w * 0.5 + 0.5;
+    vec2 currUv = currMotionClip.xy / currMotionClip.w * 0.5 + 0.5;
+    vec2 prevMotionUv = prevMotionClip.xy / prevMotionClip.w * 0.5 + 0.5;
     vec3 hist = sanitizeColor(texture2D(tPrev, prevUv).rgb);
     hist = clamp(hist, vec3(0.0), vec3(16.0));
 
@@ -248,7 +257,7 @@ const TAA_FRAG = /* glsl */ `
       }
     }
     hist = clamp(hist, mn, mx);
-    float motionPx = length((currUv - prevUv) * uResolution);
+    float motionPx = length((currUv - prevMotionUv) * uResolution);
     float currentWeight = mix(uBaseWeight, 0.9, smoothstep(1.0, 22.0, motionPx));
     vec3 col = sanitizeColor(mix(hist, cur, currentWeight));
     gl_FragColor = vec4(col, 1.0);
@@ -267,8 +276,9 @@ class TaaPass extends Pass {
       tPrev: { value: null },
       uResolution: { value: new THREE.Vector2(width, height) },
       uCurrInvViewProj: { value: new THREE.Matrix4() },
-      uCurrViewProj: { value: new THREE.Matrix4() },
       uPrevViewProj: { value: new THREE.Matrix4() },
+      uCurrViewProjUnjittered: { value: new THREE.Matrix4() },
+      uPrevViewProjUnjittered: { value: new THREE.Matrix4() },
       uSkipHistory: { value: 1 },
       uBaseWeight: { value: 0.1 },
     });
@@ -691,8 +701,8 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
     const H = renderHeight;
     const proj = camera.projectionMatrix;
 
-    // Unjittered current view-projection: used for temporal reprojection and
-    // motion vectors so sub-pixel jitter does not show up as camera motion.
+    // Unjittered current view-projection: used for motion vectors so sub-pixel
+    // jitter does not show up as camera motion.
     currUnjitteredVP.multiplyMatrices(proj, camera.matrixWorldInverse);
     const prevUnjitteredForPass = firstFrame ? currUnjitteredVP : prevUnjitteredVP;
 
@@ -708,6 +718,7 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
 
     currVP.multiplyMatrices(proj, camera.matrixWorldInverse);
     invCurrVP.copy(currVP).invert();
+    const prevJitteredForPass = firstFrame ? currVP : prevVP;
 
     ssrPass.ssrMaterial.uniforms.cameraProjectionMatrix.value.copy(proj);
     ssrPass.ssrMaterial.uniforms.cameraInverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
@@ -721,8 +732,9 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
     const taaU = taaPass.material.uniforms;
     taaU.tDepth.value = depthTexture;
     taaU.uCurrInvViewProj.value.copy(invCurrVP);
-    taaU.uCurrViewProj.value.copy(currUnjitteredVP);
-    taaU.uPrevViewProj.value.copy(prevUnjitteredForPass);
+    taaU.uPrevViewProj.value.copy(prevJitteredForPass);
+    taaU.uCurrViewProjUnjittered.value.copy(currUnjitteredVP);
+    taaU.uPrevViewProjUnjittered.value.copy(prevUnjitteredForPass);
     taaU.uBaseWeight.value = mobile ? 0.13 : 0.1;
 
     gradePass.material.uniforms.tDepth.value = depthTexture;
