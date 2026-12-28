@@ -166,7 +166,14 @@ export function createControls({ camera, domElement }) {
   let touchDetected = false;
   if (typeof window !== 'undefined') {
     touchDetected = 'ontouchstart' in window ||
-      (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0);
+      (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0) ||
+      (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches);
+  }
+
+  function isCoarsePointer() {
+    if (typeof window === 'undefined') return touchDetected;
+    if (touchDetected) return true;
+    return typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
   }
 
   const listeners = [];
@@ -453,9 +460,18 @@ export function createControls({ camera, domElement }) {
     resetJoystickInput();
   }
 
+  function updateJoystickPlacement() {
+    if (!joystick.base || typeof window === 'undefined') return;
+    // On tablets / landscape phones the left panel covers the bottom-left corner,
+    // so park the touch joystick at the bottom-right for coarse-pointer widths > 720px.
+    const placeRight = isCoarsePointer() && window.innerWidth > 720;
+    joystick.base.classList.toggle('walk-joystick--right', placeRight);
+  }
+
   function updateJoystickVisibility() {
     if (!joystick.base) return;
     joystick.base.style.display = touchDetected && mode === 'walk' && !disposed ? 'block' : 'none';
+    updateJoystickPlacement();
   }
 
   function onJoystickDown(event) {
@@ -602,6 +618,7 @@ export function createControls({ camera, domElement }) {
     addListener(window, 'keydown', onKeyDown);
     addListener(window, 'keyup', onKeyUp);
     addListener(window, 'blur', onWindowBlur);
+    addListener(window, 'resize', updateJoystickPlacement);
   }
 
   if (touchDetected) ensureJoystick();

@@ -1,0 +1,457 @@
+diff --git a/src/controls.js b/src/controls.js
+index 731dd92..463e6fe 100644
+--- a/src/controls.js
++++ b/src/controls.js
+@@ -166,7 +166,14 @@ export function createControls({ camera, domElement }) {
+   let touchDetected = false;
+   if (typeof window !== 'undefined') {
+     touchDetected = 'ontouchstart' in window ||
+-      (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0);
++      (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0) ||
++      (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches);
++  }
++
++  function isCoarsePointer() {
++    if (typeof window === 'undefined') return touchDetected;
++    if (touchDetected) return true;
++    return typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+   }
+ 
+   const listeners = [];
+@@ -453,9 +460,18 @@ export function createControls({ camera, domElement }) {
+     resetJoystickInput();
+   }
+ 
++  function updateJoystickPlacement() {
++    if (!joystick.base || typeof window === 'undefined') return;
++    // On tablets / landscape phones the left panel covers the bottom-left corner,
++    // so park the touch joystick at the bottom-right for coarse-pointer widths > 720px.
++    const placeRight = isCoarsePointer() && window.innerWidth > 720;
++    joystick.base.classList.toggle('walk-joystick--right', placeRight);
++  }
++
+   function updateJoystickVisibility() {
+     if (!joystick.base) return;
+     joystick.base.style.display = touchDetected && mode === 'walk' && !disposed ? 'block' : 'none';
++    updateJoystickPlacement();
+   }
+ 
+   function onJoystickDown(event) {
+@@ -602,6 +618,7 @@ export function createControls({ camera, domElement }) {
+     addListener(window, 'keydown', onKeyDown);
+     addListener(window, 'keyup', onKeyUp);
+     addListener(window, 'blur', onWindowBlur);
++    addListener(window, 'resize', updateJoystickPlacement);
+   }
+ 
+   if (touchDetected) ensureJoystick();
+diff --git a/src/main.js b/src/main.js
+index dadf4b2..130807f 100644
+--- a/src/main.js
++++ b/src/main.js
+@@ -116,12 +116,10 @@ async function loadPlace(req, { fromRetry = false } = {}) {
+   } catch (err) {
+     if (token !== loadToken) return;
+     if (err?.name === 'AbortError') return;
+-    console.error(err);
++    console.error('[loadPlace]', err);
+     ui.setLoading(false);
+     ui.setStatus('장소를 불러오지 못했어요', 'error');
+-    ui.showError(
+-      `${label} 데이터를 불러오지 못했어요. ${err?.message ? `(${err.message})` : ''}\n잠시 뒤 다시 시도하거나 다른 장소를 골라보세요.`
+-    );
++    ui.showError('지도 서버에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.');
+   }
+ }
+ 
+diff --git a/src/style.css b/src/style.css
+index 08dedb2..1168d74 100644
+--- a/src/style.css
++++ b/src/style.css
+@@ -109,6 +109,10 @@ button {
+   background: #c9d5e0;
+ }
+ 
++#scene:focus {
++  outline: none;
++}
++
+ #ui {
+   position: absolute;
+   inset: 0;
+@@ -1892,6 +1896,149 @@ button {
+   }
+ }
+ 
++/* ------------------------------------------------------------------ */
++/* Touch devices wider than 720px (tablet / landscape phone)           */
++/* ------------------------------------------------------------------ */
++
++@media (min-width: 721px) {
++  /* Park the touch joystick on the bottom-right, clear of the left panel. */
++  .walk-joystick--right {
++    left: auto !important;
++    right: 24px !important;
++    bottom: calc(24px + env(safe-area-inset-bottom, 0px)) !important;
++  }
++
++  #ui[data-touch="true"] .hint-item[data-hint="walk"],
++  #ui[data-touch="true"] .hint-item[data-hint="run"],
++  #ui[data-touch="true"] .hint-item[data-hint="zoom"] {
++    display: none;
++  }
++
++  #ui[data-touch="true"] .hint-bar {
++    left: calc(var(--panel-w) + var(--panel-gap) + 12px);
++    right: 164px;
++    bottom: calc(24px + env(safe-area-inset-bottom, 0px));
++    transform: none;
++    max-width: none;
++    gap: 7px;
++    padding: 7px 12px;
++    font-size: 11px;
++  }
++
++  #ui[data-touch="true"] .hint-item + .hint-item {
++    padding-left: 0;
++    border-left: 0;
++  }
++
++  #ui[data-touch="true"] .toast {
++    left: auto;
++    right: 24px;
++    bottom: calc(164px + env(safe-area-inset-bottom, 0px));
++    max-width: min(420px, calc(100vw - var(--panel-w) - var(--panel-gap) - 60px));
++    transform: translateY(8px);
++  }
++
++  #ui[data-touch="true"] .toast.is-visible {
++    transform: translateY(0);
++  }
++}
++
++/* ------------------------------------------------------------------ */
++/* Coarse pointer / touch accessibility                                */
++/* ------------------------------------------------------------------ */
++
++@media (pointer: coarse), (any-pointer: coarse) {
++  .sheet-toggle {
++    min-height: 44px;
++    padding: 10px 16px;
++    font-size: 12px;
++  }
++
++  .brand-help {
++    width: 44px;
++    height: 44px;
++  }
++
++  #search-input {
++    height: 46px;
++    font-size: 16px;
++  }
++
++  .search-submit {
++    height: 44px;
++    min-width: 52px;
++    margin: 1px;
++  }
++
++  .loc-btn {
++    height: 46px;
++  }
++
++  .mode-toggle {
++    padding: 0;
++  }
++
++  .mode-btn {
++    height: 44px;
++    padding: 0 14px;
++  }
++
++  .error-retry {
++    height: 44px;
++    padding: 0 18px;
++  }
++
++  .welcome-close {
++    width: 44px;
++    height: 44px;
++  }
++}
++
++#ui[data-touch="true"] .sheet-toggle {
++  min-height: 44px;
++  padding: 10px 16px;
++  font-size: 12px;
++}
++
++#ui[data-touch="true"] .brand-help {
++  width: 44px;
++  height: 44px;
++}
++
++#ui[data-touch="true"] #search-input {
++  height: 46px;
++  font-size: 16px;
++}
++
++#ui[data-touch="true"] .search-submit {
++  height: 44px;
++  min-width: 52px;
++  margin: 1px;
++}
++
++#ui[data-touch="true"] .loc-btn {
++  height: 46px;
++}
++
++#ui[data-touch="true"] .mode-toggle {
++  padding: 0;
++}
++
++#ui[data-touch="true"] .mode-btn {
++  height: 44px;
++  padding: 0 14px;
++}
++
++#ui[data-touch="true"] .error-retry {
++  height: 44px;
++  padding: 0 18px;
++}
++
++#ui[data-touch="true"] .welcome-close {
++  width: 44px;
++  height: 44px;
++}
++
+ @media (max-width: 380px) {
+   .hint-item[data-hint="run"] {
+     display: none;
+diff --git a/src/ui.js b/src/ui.js
+index 77442b3..227dbb5 100644
+--- a/src/ui.js
++++ b/src/ui.js
+@@ -205,6 +205,12 @@ const ARROW_ICON = `
+ 
+ const STATUS_KINDS = new Set(['ok', 'warn', 'error']);
+ const DEFAULT_SEARCH_ERROR = '검색에 실패했어요. 잠시 뒤 다시 시도해 주세요.';
++const DEFAULT_LOAD_ERROR = '지도 서버에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.';
++const DEFAULT_ERROR = '알 수 없는 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.';
++
++// Technical details (HTTP status, endpoint hosts, nested browser errors) belong
++// in the console only; the visible message must stay short and Korean.
++const TECHNICAL_MESSAGE_RE = /[(){}[\]]|https?:\/\/|\b(?:HTTP|Overpass|JSON|TypeError|NetworkError|AbortError|Failed to fetch|Load failed|timeout)\b/i;
+ 
+ function makeSpan(className, text) {
+   const el = document.createElement('span');
+@@ -234,7 +240,31 @@ function parseFragment(markup) {
+ 
+ function koreanMessage(err) {
+   const message = err && typeof err.message === 'string' ? err.message.trim() : '';
+-  return /[가-힣]/.test(message) ? message : '';
++  if (!/[가-힣]/.test(message)) return '';
++  if (TECHNICAL_MESSAGE_RE.test(message)) return '';
++  return message;
++}
++
++function sanitizeErrorMessage(message) {
++  const raw = message == null ? '' : String(message).trim();
++  if (!raw) return DEFAULT_ERROR;
++  if (!/[가-힣]/.test(raw)) return DEFAULT_LOAD_ERROR;
++  if (TECHNICAL_MESSAGE_RE.test(raw)) return DEFAULT_LOAD_ERROR;
++  return raw;
++}
++
++function focusElement(el) {
++  if (!el || typeof el.focus !== 'function') return false;
++  try {
++    el.focus({ preventScroll: true });
++  } catch {
++    try {
++      el.focus();
++    } catch {
++      return false;
++    }
++  }
++  return document.activeElement === el;
+ }
+ 
+ function geoErrorMessage(err) {
+@@ -326,8 +356,69 @@ export function initUI(options = {}) {
+   let locating = false;
+   let sheetCollapsed = false;
+   let lastFocus = null;
++  let pendingFocus = null;
+   let toastTimer = 0;
+ 
++  /* ------------------------------ focus -------------------------------- */
++
++  function describeActiveElement() {
++    const active = document.activeElement;
++    if (!active || active === document.body || active === document.documentElement) return null;
++    if (active.classList && active.classList.contains('landmark-card') && active.dataset.id != null) {
++      return { kind: 'landmark', id: active.dataset.id };
++    }
++    if (searchResults.contains(active)) return { kind: 'fallback' };
++    if (active === searchInput || searchForm.contains(active)) return { kind: 'search' };
++    return { kind: 'element', el: active };
++  }
++
++  function rememberFocus(fallback) {
++    pendingFocus = describeActiveElement() || fallback || null;
++  }
++
++  function captureFocusForLoad() {
++    if (pendingFocus) return;
++    pendingFocus = describeActiveElement();
++  }
++
++  function canReceiveFocus(el) {
++    if (!el || el === document.body || el === document.documentElement) return false;
++    if (!document.contains(el) || el.hidden) return false;
++    if (typeof el.closest === 'function' && el.closest('[inert]')) return false;
++    let rects;
++    try {
++      rects = el.getClientRects();
++    } catch {
++      return false;
++    }
++    return Boolean(rects && rects.length > 0);
++  }
++
++  function restoreFocusAfterLoad() {
++    const target = pendingFocus;
++    pendingFocus = null;
++    if (!target) return;
++
++    if (target.kind === 'landmark') {
++      const card = cardById.get(String(target.id));
++      if (canReceiveFocus(card) && focusElement(card)) return;
++    } else if (target.kind === 'search') {
++      if (canReceiveFocus(searchInput) && focusElement(searchInput)) return;
++    } else if (target.kind === 'element') {
++      if (canReceiveFocus(target.el) && focusElement(target.el)) return;
++    }
++
++    // Removed search results / collapsed sheets leave no visible panel target;
++    // fall back to the map canvas, then to the live status line.
++    const scene = document.getElementById('scene');
++    if (scene) {
++      if (!scene.hasAttribute('tabindex')) scene.setAttribute('tabindex', '-1');
++      if (focusElement(scene)) return;
++    }
++    if (!statusLine.hasAttribute('tabindex')) statusLine.setAttribute('tabindex', '-1');
++    focusElement(statusLine);
++  }
++
+   /* ----------------------------- landmarks ----------------------------- */
+ 
+   function setActiveLandmark(id) {
+@@ -349,6 +440,7 @@ export function initUI(options = {}) {
+   }
+ 
+   function pickLandmark(id) {
++    rememberFocus({ kind: 'landmark', id: String(id) });
+     setActiveLandmark(id);
+     clearSearchResults();
+     collapseSheetIfMobile();
+@@ -449,6 +541,7 @@ export function initUI(options = {}) {
+       }
+ 
+       button.addEventListener('click', () => {
++        rememberFocus({ kind: 'fallback' });
+         clearSearchResults();
+         if (pick) pick(result);
+       });
+@@ -467,6 +560,7 @@ export function initUI(options = {}) {
+ 
+   function handleResultPick(result) {
+     if (!result) return;
++    if (!pendingFocus) rememberFocus({ kind: 'fallback' });
+     if (result.name) searchInput.value = String(result.name);
+     searchInput.blur();
+     collapseSheetIfMobile();
+@@ -540,6 +634,7 @@ export function initUI(options = {}) {
+             toast('현재 위치를 가져오지 못했어요.');
+             return;
+           }
++          rememberFocus({ kind: 'element', el: locBtn });
+           collapseSheetIfMobile();
+           if (typeof onCoord === 'function') onCoord(lat, lon);
+         },
+@@ -590,12 +685,14 @@ export function initUI(options = {}) {
+   function setLoading(showing, message) {
+     const on = Boolean(showing);
+     if (on) {
++      captureFocusForLoad();
+       if (typeof message === 'string' && message.trim()) loadingMsg.textContent = message;
+       errorBox.hidden = true;
+     }
+     loadingOverlay.classList.toggle('is-hidden', !on);
+     loadingOverlay.setAttribute('aria-hidden', on ? 'false' : 'true');
+     syncBackgroundInert();
++    if (!on) restoreFocusAfterLoad();
+   }
+ 
+   function setReady(info) {
+@@ -613,14 +710,12 @@ export function initUI(options = {}) {
+     loadingOverlay.classList.add('is-hidden');
+     loadingOverlay.setAttribute('aria-hidden', 'true');
+     syncBackgroundInert();
+-    errorMsg.textContent =
+-      message == null || message === ''
+-        ? '알 수 없는 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.'
+-        : String(message);
++    pendingFocus = null;
++    errorMsg.textContent = sanitizeErrorMessage(message);
+     errorBox.hidden = false;
+     expandSheetIfMobile();
+     panelBody.scrollTop = panelBody.scrollHeight;
+-    try { errorRetry.focus({ preventScroll: true }); } catch { errorRetry.focus(); }
++    focusElement(errorRetry);
+   }
+ 
+   function toast(text) {
+@@ -643,6 +738,7 @@ export function initUI(options = {}) {
+   }
+ 
+   errorRetry.addEventListener('click', () => {
++    rememberFocus({ kind: 'fallback' });
+     errorBox.hidden = true;
+     if (typeof onRetry === 'function') onRetry();
+   });
+@@ -702,7 +798,7 @@ export function initUI(options = {}) {
+ 
+   function showWelcome() {
+     if (!welcomeBackdrop.hidden) {
+-      welcomeStart.focus({ preventScroll: true });
++      if (!focusElement(welcomeStart)) focusElement(welcomeClose);
+       return;
+     }
+     lastFocus =
+@@ -711,9 +807,7 @@ export function initUI(options = {}) {
+         : null;
+     welcomeBackdrop.hidden = false;
+     syncBackgroundInert();
+-    window.requestAnimationFrame(() => {
+-      if (!welcomeBackdrop.hidden) welcomeStart.focus({ preventScroll: true });
+-    });
++    if (!focusElement(welcomeStart)) focusElement(welcomeClose);
+   }
+ 
+   function hideWelcome() {
+@@ -722,6 +816,12 @@ export function initUI(options = {}) {
+     syncBackgroundInert();
+     if (lastFocus && document.contains(lastFocus) && typeof lastFocus.focus === 'function') {
+       lastFocus.focus({ preventScroll: true });
++    } else if (welcomeBackdrop.contains(document.activeElement)) {
++      try {
++        document.activeElement.blur();
++      } catch {
++        // Ignore blur failures on detached or non-blurrable elements.
++      }
+     }
+     lastFocus = null;
+   }

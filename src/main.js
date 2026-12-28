@@ -116,12 +116,10 @@ async function loadPlace(req, { fromRetry = false } = {}) {
   } catch (err) {
     if (token !== loadToken) return;
     if (err?.name === 'AbortError') return;
-    console.error(err);
+    console.error('[loadPlace]', err);
     ui.setLoading(false);
     ui.setStatus('장소를 불러오지 못했어요', 'error');
-    ui.showError(
-      `${label} 데이터를 불러오지 못했어요. ${err?.message ? `(${err.message})` : ''}\n잠시 뒤 다시 시도하거나 다른 장소를 골라보세요.`
-    );
+    ui.showError('지도 서버에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.');
   }
 }
 

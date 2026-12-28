@@ -1,2 +1,12 @@
 Claude Code doesn't recognize the model "deepseek/deepseek-v4.1-flash-eco", so it assumes a context window of 1m tokens. Update Claude Code, or see https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id to set the window.
 [claude-code:unrecognized_model] {"model":"deepseek/deepseek-v4.1-flash-eco","query_source":"sdk"}
+Implemented all requested fixes in `src/scene.js` only:
+
+- **Signs (P1-1, P3-6, item 9):** Corrected the vertical protruding sign Face B UVs so all triangles keep bottom `v0`/top `v1` with mirrored U; kept facade sign offsets/normals outward; label-to-building matching now uses `pointInPolygon` first, then nearest ring-boundary distance instead of centroid distance.
+- **Sidewalks/curbs (P1-2, P2-1):** Clip curb/sidewalk runs around intersecting roads, their sidewalks, and road ends; fixed curb winding/normals for both sides (`buildCurbEdgeGeometry`); curbs start at ground level for grounding.
+- **Z-fighting/layers (P1-3):** Added class-separated and per-road-slotted y offsets for roads, patches, lanes, crosswalks, pedestrian paths, water/park/waterways, raised sidewalks/curbs; clipped lane markings near intersections; added polygonOffset to asphalt, sidewalk, pedestrian materials.
+- **Roofs (P3-1/P3-2):** Fixed sawtooth winding/normals for both slope and vertical faces; gable/sawtooth prisms now require a convex, bounding-rectangle-fitting footprint, otherwise fall back to flat roofs.
+- **Trees (P3-4):** Trees skip building footprints (with edge probes), road surfaces, and crowded spots, with count cap preserved.
+- **Sky/HDRI (P3-5):** Replaced flat vertex-color sky with a procedural shader dome (deep blue zenith, hazy warm sun-side horizon, sun glow/disc aligned to `SUN_DIRECTION`, subtle cloud streaks), centered on the camera; HDRI remains PMREM-only for PBR environment lighting; added loader abort/dispose cleanup; removed the empty `shadowIfNeeded` stub.
+
+Verified with `node --check src/scene.js`, `npm test` (26/26 passing), `vite build --outDir /tmp/vite-check`, and a headless Chromium runtime check showing blue sky and no console exceptions.

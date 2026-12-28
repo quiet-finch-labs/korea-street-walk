@@ -638,8 +638,11 @@ function buildDashedRibbon(points, width, dashLen, gapLen, y, phase = 0) {
   return geom;
 }
 
-function buildCurbGeometry(points, halfWidth, y0, y1, sideSign) {
-  const pts = cleanPolyline(points);
+// Builds a vertical curb face along an edge polyline that is already offset
+// sideSign*halfWidth from the road centerline. Winding is oriented to match the
+// face normal (toward the road center) for both sides.
+function buildCurbEdgeGeometry(edgePoints, y0, y1, sideSign) {
+  const pts = cleanPolyline(edgePoints);
   if (!pts) return null;
   const positions = [];
   const normals = [];
@@ -651,28 +654,27 @@ function buildCurbGeometry(points, halfWidth, y0, y1, sideSign) {
     if (segLen < 1e-4) continue;
     const de = (b[0] - a[0]) / segLen;
     const dn = (b[1] - a[1]) / segLen;
-    const nE = dn, nN = -de; // left normal
-    const e0e = a[0] + nE * halfWidth * sideSign;
-    const e0n = a[1] + nN * halfWidth * sideSign;
-    const e1e = b[0] + nE * halfWidth * sideSign;
-    const e1n = b[1] + nN * halfWidth * sideSign;
-    // Face normal toward road center.
-    const fE = -nE * sideSign;
-    const fN = -nN * sideSign;
+    // Face normal points from the offset edge back toward the road center.
+    const fE = -dn * sideSign;
+    const fN = de * sideSign;
+    const nx = fE;
+    const nz = -fN;
     const u0 = dist * 0.58;
     const u1 = (dist + segLen) * 0.58;
-    const verts = [
-      [e0e, y0, -e0n, u0, 0],
-      [e1e, y0, -e1n, u1, 0],
-      [e1e, y1, -e1n, u1, 0.09],
-      [e0e, y0, -e0n, u0, 0],
-      [e1e, y1, -e1n, u1, 0.09],
-      [e0e, y1, -e0n, u0, 0.09],
-    ];
-    for (const [x, y, z, u, v] of verts) {
-      positions.push(x, y, z);
-      normals.push(fE, 0, -fN);
-      uvs.push(u, v);
+    const A = [a[0], y0, -a[1], u0, 0];
+    const B = [b[0], y0, -b[1], u1, 0];
+    const C = [b[0], y1, -b[1], u1, 0.09];
+    const D = [a[0], y1, -a[1], u0, 0.09];
+    // Winding of (A,B,C) in three coords has horizontal direction (dn, de),
+    // so flip when the desired face normal points the other way.
+    const flip = dn * nx + de * nz < 0;
+    const tris = flip ? [[A, C, B], [A, D, C]] : [[A, B, C], [A, C, D]];
+    for (const tri of tris) {
+      for (const v of tri) {
+        positions.push(v[0], v[1], v[2]);
+        normals.push(nx, 0, nz);
+        uvs.push(v[3], v[4]);
+      }
     }
     dist += segLen;
   }
@@ -684,6 +686,11 @@ function buildCurbGeometry(points, halfWidth, y0, y1, sideSign) {
   return geom;
 }
 
+function buildCurbGeometry(points, halfWidth, y0, y1, sideSign) {
+  const edgePts = offsetPolyline(points, sideSign * halfWidth);
+  return edgePts ? buildCurbEdgeGeometry(edgePts, y0, y1, sideSign) : null;
+}
+
 function pointToSegment(px, py, ax, ay, bx, by) {
   const dx = bx - ax, dy = by - ay;
   const len2 = dx * dx + dy * dy;
@@ -691,6 +698,60 @@ function pointToSegment(px, py, ax, ay, bx, by) {
   const t = clamp(((px - ax) * dx + (py - ay) * dy) / len2, 0, 1);
   const x = ax + dx * t, y = ay + dy * t;
   return { dist: Math.hypot(px - x, py - y), x, y };
+}
+
+function pointToRingBoundaryDistance(px, py, ring) {
+  let best = Infinity;
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % ring.length];
+    const d = pointToSegment(px, py, a[0], a[1], b[0], b[1]).dist;
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+// Clips a polyline into contiguous runs whose points satisfy isSafe(e, n),
+// dropping the first/last endTrim meters. Original vertices are preserved.
+function clipPolylineRuns(points, isSafe, endTrim = 0, step = 2.0) {
+  const pts = cleanPolyline(points);
+  if (!pts) return [];
+  let total = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    total += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+  }
+  if (!(total > 1e-4)) return [];
+  const runs = [];
+  let run = [];
+  let dist = 0;
+  const flush = () => {
+    if (run.length >= 2) runs.push(run);
+    run = [];
+  };
+  const pushPoint = (e, n, d) => {
+    if (d < endTrim || d > total - endTrim || !isSafe(e, n)) {
+      flush();
+      return;
+    }
+    const last = run[run.length - 1];
+    if (last && Math.abs(last[0] - e) < 1e-5 && Math.abs(last[1] - n) < 1e-5) return;
+    run.push([e, n]);
+  };
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (len < 1e-4) continue;
+    const de = (b[0] - a[0]) / len;
+    const dn = (b[1] - a[1]) / len;
+    const steps = Math.max(1, Math.ceil(len / step));
+    for (let k = 0; k <= steps; k++) {
+      const f = k / steps;
+      pushPoint(a[0] + de * len * f, a[1] + dn * len * f, dist + len * f);
+    }
+    dist += len;
+  }
+  flush();
+  return runs;
 }
 
 function sampleAlong(points, step, phase = 0) {
@@ -814,6 +875,49 @@ function footprintFrame(ring) {
   return { cx, cy, de, dn, pe, pn, minU, maxU, minV, maxV, toWorld };
 }
 
+function ringIsConvex(ring) {
+  const n = ring.length;
+  if (n < 3) return false;
+  const area = signedAreaXZ(ring);
+  if (Math.abs(area) < 1e-6) return false;
+  const sign = area > 0 ? 1 : -1;
+  for (let i = 0; i < n; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    const c = ring[(i + 2) % n];
+    const x1 = b[0] - a[0], z1 = -(b[1] - a[1]);
+    const x2 = c[0] - b[0], z2 = -(c[1] - b[1]);
+    if ((x1 * z2 - x2 * z1) * sign < -1e-6) return false;
+  }
+  return true;
+}
+
+// Gable/sawtooth prisms are built from the oriented bounding rectangle. Only
+// allow them when the footprint is convex and fills that rectangle closely
+// enough that the prism will not overhang empty space on concave/irregular plans.
+function roofFootprintFits(ring, frame, inset = 0.12) {
+  if (!ringIsConvex(ring)) return false;
+  const u0 = frame.minU + inset;
+  const u1 = frame.maxU - inset;
+  const v0 = frame.minV + inset;
+  const v1 = frame.maxV - inset;
+  if (u1 <= u0 || v1 <= v0) return false;
+  const corners = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+  for (const [u, v] of corners) {
+    const e = frame.cx + u * frame.de + v * frame.pe;
+    const n = frame.cy + u * frame.dn + v * frame.pn;
+    if (!pointInPolygon(e, n, ring)) return false;
+  }
+  for (const p of ring) {
+    const u = (p[0] - frame.cx) * frame.de + (p[1] - frame.cy) * frame.dn;
+    const v = (p[0] - frame.cx) * frame.pe + (p[1] - frame.cy) * frame.pn;
+    const du = Math.min(Math.abs(u - frame.minU), Math.abs(u - frame.maxU));
+    const dv = Math.min(Math.abs(v - frame.minV), Math.abs(v - frame.maxV));
+    if (Math.min(du, dv) > 0.4) return false;
+  }
+  return true;
+}
+
 function makeGableRoofGeometry(ring, baseY, overhang, rise) {
   const f = footprintFrame(ring);
   const u0 = f.minU - overhang;
@@ -883,20 +987,26 @@ function makeSawtoothRoofGeometry(ring, baseY, teeth, rise) {
   const positions = [];
   const normals = [];
   const uvs = [];
-  const addTri = (p0, p1, p2) => {
-    const ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
-    const vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+  const addTri = (p0, p1, p2, faceDir) => {
+    let b = p1, c = p2;
+    const ux = b[0] - p0[0], uy = b[1] - p0[1], uz = b[2] - p0[2];
+    const vx = c[0] - p0[0], vy = c[1] - p0[1], vz = c[2] - p0[2];
     let nx = uy * vz - uz * vy;
     let ny = uz * vx - ux * vz;
     let nz = ux * vy - uy * vx;
+    if (faceDir === 'up' ? ny < 0 : (nx * faceDir[0] + ny * faceDir[1] + nz * faceDir[2]) < 0) {
+      b = p2; c = p1;
+      nx = -nx; ny = -ny; nz = -nz;
+    }
     const len = Math.hypot(nx, ny, nz) || 1;
     nx /= len; ny /= len; nz /= len;
-    for (const p of [p0, p1, p2]) {
+    for (const p of [p0, b, c]) {
       positions.push(p[0], p[1], p[2]);
       normals.push(nx, ny, nz);
       uvs.push((p[0]) / 2.6, (-p[2]) / 2.6);
     }
   };
+  const outU = [f.de, 0, -f.dn];
   const n = clamp(Math.round(teeth), 2, 5);
   for (let i = 0; i < n; i++) {
     const ua = u0 + ((u1 - u0) * i) / n;
@@ -908,10 +1018,10 @@ function makeSawtoothRoofGeometry(ring, baseY, teeth, rise) {
     const Q0 = f.toWorld(ub, v0, baseY);
     const Q1 = f.toWorld(ub, v1, baseY);
     // Slope faces up; vertical face faces +u.
-    addTri(P0, P1, P2);
-    addTri(P0, P2, P3);
-    addTri(P3, P2, Q1);
-    addTri(P3, Q1, Q0);
+    addTri(P0, P1, P2, 'up');
+    addTri(P0, P2, P3, 'up');
+    addTri(P3, P2, Q1, outU);
+    addTri(P3, Q1, Q0, outU);
   }
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -1170,12 +1280,16 @@ export function createStreetScene({ canvas } = {}) {
   function getAsphaltMaterial(kind) {
     return material(`asphalt:${kind}`, () => {
       const tint = kind === 'major' ? 0xffffff : kind === 'secondary' ? 0xe9e7e2 : 0xdedbd4;
-      return pbrFromSurface(textures.surfaces.asphalt, {
+      const mat = pbrFromSurface(textures.surfaces.asphalt, {
         color: tint,
         normalScale: 1.65,
         envMapIntensity: 0.55,
         side: THREE.DoubleSide,
       });
+      mat.polygonOffset = true;
+      mat.polygonOffsetFactor = -1;
+      mat.polygonOffsetUnits = -1;
+      return mat;
     });
   }
 
@@ -1195,25 +1309,33 @@ export function createStreetScene({ canvas } = {}) {
   }
 
   function getSidewalkMaterial() {
-    return material('sidewalk', () =>
-      pbrFromSurface(textures.surfaces.sidewalk, {
+    return material('sidewalk', () => {
+      const mat = pbrFromSurface(textures.surfaces.sidewalk, {
         color: 0xf2ede4,
         normalScale: 1.85,
         envMapIntensity: 0.55,
         side: THREE.DoubleSide,
-      }),
-    );
+      });
+      mat.polygonOffset = true;
+      mat.polygonOffsetFactor = -1;
+      mat.polygonOffsetUnits = -1;
+      return mat;
+    });
   }
 
   function getPedestrianMaterial() {
-    return material('pedestrian', () =>
-      pbrFromSurface(textures.surfaces.pedestrian, {
+    return material('pedestrian', () => {
+      const mat = pbrFromSurface(textures.surfaces.pedestrian, {
         color: 0xf2eee6,
         normalScale: 1.9,
         envMapIntensity: 0.55,
         side: THREE.DoubleSide,
-      }),
-    );
+      });
+      mat.polygonOffset = true;
+      mat.polygonOffsetFactor = -1;
+      mat.polygonOffsetUnits = -1;
+      return mat;
+    });
   }
 
   function getGrassMaterial(tone = 0) {
@@ -1307,48 +1429,112 @@ export function createStreetScene({ canvas } = {}) {
   ground.receiveShadow = true;
   scene.add(ground);
 
-  // Procedural midday sky dome (blue zenith, bright hazy horizon, subtle sun glow).
-  // The existing HDRI still drives image-based lighting and reflections.
-  const skyGeometry = new THREE.SphereGeometry(1800, 48, 24);
-  {
-    const pos = skyGeometry.getAttribute('position');
-    const colors = new Float32Array(pos.count * 3);
-    const cTop = new THREE.Color(0x5889bd);
-    const cHorizon = new THREE.Color(0xdfe7ec);
-    const cWarm = new THREE.Color(0xf1dcc0);
-    const dir = new THREE.Vector3();
-    const col = new THREE.Color();
-    const smooth = (a, b, x) => {
-      const t = clamp((x - a) / (b - a), 0, 1);
-      return t * t * (3 - 2 * t);
-    };
-    for (let i = 0; i < pos.count; i++) {
-      dir.set(pos.getX(i), pos.getY(i), pos.getZ(i)).normalize();
-      const up = clamp(dir.y, 0, 1);
-      const grad = Math.pow(smooth(0.0, 0.72, up), 0.82);
-      col.copy(cHorizon).lerp(cTop, grad);
-      const sunDot = Math.max(dir.x * SUN_DIRECTION.x + dir.y * SUN_DIRECTION.y + dir.z * SUN_DIRECTION.z, 0);
-      const horizonWarm = 1 - smooth(0.02, 0.18, dir.y);
-      col.lerp(cWarm, horizonWarm * 0.32 * (0.35 + 0.65 * sunDot));
-      col.r += sunDot ** 24 * 0.55;
-      col.g += sunDot ** 24 * 0.42;
-      col.b += sunDot ** 24 * 0.26;
-      if (dir.y < 0) col.multiplyScalar(0.78);
-      colors[i * 3] = col.r;
-      colors[i * 3 + 1] = col.g;
-      colors[i * 3 + 2] = col.b;
-    }
-    skyGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  }
-  const skyMaterial = new THREE.MeshBasicMaterial({
-    vertexColors: true,
+  let disposed = false;
+
+  // Procedural midday sky dome (rich blue zenith, hazy warm horizon, sun glow
+  // aligned with SUN_DIRECTION, subtle cirrus streaks). The HDRI still drives
+  // image-based PBR lighting via PMREM, but the dome provides the background.
+  const skyGeometry = new THREE.SphereGeometry(1800, 64, 32);
+  const skyMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uSunDir: { value: SUN_DIRECTION.clone() },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying vec3 vDir;
+      uniform vec3 uSunDir;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+      float noise2(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.55;
+        for (int i = 0; i < 4; i++) {
+          v += a * noise2(p);
+          p = p * 2.07 + vec2(17.3, 9.1);
+          a *= 0.5;
+        }
+        return v;
+      }
+      void main() {
+        vec3 dir = normalize(vDir);
+        float up = clamp(dir.y, 0.0, 1.0);
+
+        vec3 zenith = vec3(0.022, 0.105, 0.39);
+        vec3 midSky = vec3(0.115, 0.32, 0.68);
+        vec3 horizon = vec3(0.62, 0.735, 0.84);
+        vec3 warm = vec3(0.98, 0.74, 0.46);
+
+        vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.32, up));
+        col = mix(col, zenith, smoothstep(0.22, 0.92, up));
+
+        // Sun alignment (uniform matches the directional light direction).
+        float sunDot = max(dot(dir, uSunDir), 0.0);
+        float az = 0.5 + 0.5 * dot(
+          normalize(dir.xz + vec2(1e-4)),
+          normalize(uSunDir.xz + vec2(1e-4))
+        );
+        float low = 1.0 - smoothstep(0.0, 0.3, up);
+
+        // Hazy warm horizon, strongest toward the sun azimuth.
+        float warmAmt = low * (0.18 + 0.82 * pow(az, 3.0));
+        col = mix(col, warm, warmAmt * 0.62);
+
+        // Broad sun glow and tight disc.
+        float glow = pow(sunDot, 24.0);
+        float glowWide = pow(sunDot, 5.0);
+        col += vec3(1.0, 0.74, 0.42) * (glow * 0.6 + glowWide * 0.10);
+        float disc = smoothstep(0.9992, 0.99965, sunDot);
+        col += vec3(5.0, 4.2, 2.8) * disc;
+
+        // Subtle high cirrus streaks; fade near the horizon to avoid aliasing.
+        float cloudFade = smoothstep(0.02, 0.2, dir.y) * (1.0 - smoothstep(0.86, 1.0, dir.y));
+        vec2 plane = dir.xz / max(dir.y + 0.16, 0.05);
+        vec2 q = vec2(plane.x * 0.6 + plane.y * 0.18, plane.y * 1.35 - plane.x * 0.25);
+        float n1 = fbm(q * 0.8 + vec2(3.1, 1.7));
+        float n2 = fbm(q * 2.4 + vec2(11.2, 4.3));
+        float streak = fbm(vec2(q.x * 0.35 - q.y * 0.4, q.y * 2.3 + q.x * 0.9) + 7.7);
+        float cloud = smoothstep(0.56, 0.84, n1 * 0.74 + n2 * 0.16 + streak * 0.24);
+        cloud *= cloudFade;
+        vec3 cloudCol = mix(vec3(0.78, 0.83, 0.9), vec3(1.0, 0.93, 0.82), 0.3 + 0.5 * pow(sunDot, 3.0));
+        col = mix(col, cloudCol, cloud * 0.42);
+
+        // Below horizon: blend to muted ground haze so there is no hard seam.
+        float below = 1.0 - smoothstep(-0.16, 0.0, dir.y);
+        col = mix(col, vec3(0.33, 0.38, 0.43), below);
+
+        gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
+      }
+    `,
     side: THREE.BackSide,
     depthWrite: false,
+    depthTest: false,
     fog: false,
   });
   const skyDome = new THREE.Mesh(skyGeometry, skyMaterial);
   skyDome.name = 'sky-dome';
   skyDome.frustumCulled = false;
+  skyDome.renderOrder = -1000;
+  skyDome.position.copy(camera.position);
   scene.add(skyDome);
 
   // HDRI environment (loads async, fallback keeps scene lit meanwhile).
@@ -1378,7 +1564,9 @@ export function createStreetScene({ canvas } = {}) {
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileEquirectangularShader();
   const hdriUrl = new URL('hdri/sky.hdr', document.baseURI).href;
-  new HDRLoader().load(
+  const hdriManager = new THREE.LoadingManager();
+  const hdriLoader = new HDRLoader(hdriManager);
+  hdriLoader.load(
     hdriUrl,
     (tex) => {
       if (disposed) {
@@ -1394,12 +1582,10 @@ export function createStreetScene({ canvas } = {}) {
         envRenderTarget = pmrem.fromEquirectangular(tex);
         scene.environment = envRenderTarget.texture;
         scene.environmentIntensity = 0.8;
-        scene.background = tex;
-        scene.backgroundIntensity = 0.42;
-        scene.backgroundBlurriness = 0.0;
       } catch (err) {
-        console.warn('HDRI setup failed', err);
-        scene.background = new THREE.Color(0xb7cfe4);
+        if (!disposed) console.warn('HDRI setup failed', err);
+        tex.dispose();
+        envTexture = null;
       } finally {
         disposePmrem();
         finishReady();
@@ -1413,7 +1599,6 @@ export function createStreetScene({ canvas } = {}) {
         return;
       }
       console.warn('HDRI load failed', err);
-      scene.background = new THREE.Color(0xb7cfe4);
       disposePmrem();
       finishReady();
     },
@@ -1446,7 +1631,6 @@ export function createStreetScene({ canvas } = {}) {
     mobile: isMobile,
   });
 
-  let disposed = false;
   let shadowDirty = true;
   let lastSunX = NaN;
   let lastSunZ = NaN;
@@ -1487,11 +1671,6 @@ export function createStreetScene({ canvas } = {}) {
     camera.aspect = cssWidth / cssHeight;
     camera.updateProjectionMatrix();
     postfx.resize(renderWidth, renderHeight);
-    shadowIfNeeded();
-  }
-
-  function shadowIfNeeded() {
-    // Keep sun shadow camera centered near the walker in update().
   }
 
   // World builder materials/meshes collected per world load.
@@ -1691,8 +1870,9 @@ export function createStreetScene({ canvas } = {}) {
     // Face A
     addTri(P0, Q0, Q1, [cell.u0, cell.v0], [cell.u1, cell.v0], [cell.u1, cell.v1]);
     addTri(P0, Q1, P1, [cell.u0, cell.v0], [cell.u1, cell.v1], [cell.u0, cell.v1]);
-    // Face B (opposite winding, mirrored U so text reads from both sides)
-    addTri(P0, Q1, Q0, [cell.u1, cell.v1], [cell.u0, cell.v1], [cell.u0, cell.v0]);
+    // Face B (opposite winding, mirrored U so text reads from both sides).
+    // Bottom vertices must keep v0 and top vertices v1 on every triangle.
+    addTri(P0, Q1, Q0, [cell.u1, cell.v0], [cell.u0, cell.v1], [cell.u0, cell.v0]);
     addTri(P0, P1, Q1, [cell.u1, cell.v0], [cell.u1, cell.v1], [cell.u0, cell.v1]);
     const geom = new THREE.BufferGeometry();
     geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -1761,12 +1941,19 @@ export function createStreetScene({ canvas } = {}) {
 
     // Roof silhouette variety.
     const roofR = r('rooftype');
+    const roofFrame = footprintFrame(ring);
     let roofType = 'flat';
     if (style === 'hanok') roofType = 'gable';
     else if (style === 'church') roofType = roofR < 0.72 ? 'gable' : 'flat';
     else if (style === 'house') roofType = height <= 11.5 && roofR < 0.62 ? 'gable' : 'flat';
     else if (style === 'commercial' && height <= 5.4 && r('lowroof') < 0.4) roofType = 'gable';
     else if (style === 'industrial' && roofR < 0.55) roofType = 'sawtooth';
+    // Gable/sawtooth prisms use the oriented bounding rectangle; fall back to
+    // a flat roof when the footprint is concave or does not fill that rectangle.
+    if ((roofType === 'gable' || roofType === 'sawtooth') &&
+        !roofFootprintFits(ring, roofFrame, 0.12)) {
+      roofType = 'flat';
+    }
 
     let parapetH = 0.25 + r('parapet') * 0.4;
     if (roofType === 'gable') parapetH = 0.1 + r('parapet') * 0.12;
@@ -1935,8 +2122,7 @@ export function createStreetScene({ canvas } = {}) {
 
     // Roof geometry.
     if (roofType === 'gable') {
-      const frame = footprintFrame(ring);
-      const span = frame.maxV - frame.minV;
+      const span = roofFrame.maxV - roofFrame.minV;
       const overhang = style === 'hanok' ? 0.55 + r('ov') * 0.25 : style === 'church' ? 0.3 : 0.32 + r('ov') * 0.18;
       const rise = style === 'church'
         ? clamp(span * 0.45, 1.4, 4.2)
@@ -2097,6 +2283,52 @@ export function createStreetScene({ canvas } = {}) {
       return false;
     };
 
+    // Spatial index of road segments for intersection clipping and tree placement.
+    const roadGridCell = 32;
+    const roadGridPad = 2.4;
+    const roadSegGrid = new Map();
+    for (let ri = 0; ri < roadInfos.length; ri++) {
+      const info = roadInfos[ri];
+      const pts = info.pts;
+      for (let pi = 0; pi < pts.length - 1; pi++) {
+        const a = pts[pi], b = pts[pi + 1];
+        if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-4) continue;
+        const seg = {
+          ax: a[0], ay: a[1], bx: b[0], by: b[1],
+          half: info.half, roadIdx: ri, ped: info.ped,
+        };
+        const pad = info.half + roadGridPad;
+        const gx0 = Math.floor((Math.min(a[0], b[0]) - pad) / roadGridCell);
+        const gx1 = Math.floor((Math.max(a[0], b[0]) + pad) / roadGridCell);
+        const gy0 = Math.floor((Math.min(a[1], b[1]) - pad) / roadGridCell);
+        const gy1 = Math.floor((Math.max(a[1], b[1]) + pad) / roadGridCell);
+        for (let gx = gx0; gx <= gx1; gx++) {
+          for (let gy = gy0; gy <= gy1; gy++) {
+            const gk = `${gx}:${gy}`;
+            let arr = roadSegGrid.get(gk);
+            if (!arr) {
+              arr = [];
+              roadSegGrid.set(gk, arr);
+            }
+            arr.push(seg);
+          }
+        }
+      }
+    }
+    const nearRoad = (e, n, selfRoadIdx, margin, includePed = true) => {
+      const arr = roadSegGrid.get(`${Math.floor(e / roadGridCell)}:${Math.floor(n / roadGridCell)}`);
+      if (!arr) return false;
+      for (let i = 0; i < arr.length; i++) {
+        const seg = arr[i];
+        if (selfRoadIdx >= 0 && seg.roadIdx === selfRoadIdx) continue;
+        if (!includePed && seg.ped) continue;
+        if (pointToSegment(e, n, seg.ax, seg.ay, seg.bx, seg.by).dist < seg.half + margin) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     // Building footprints.
     const entries = [];
     for (let i = 0; i < (world.buildings || []).length; i++) {
@@ -2152,7 +2384,9 @@ export function createStreetScene({ canvas } = {}) {
                 insideBest = ei;
               }
             }
-            const d = Math.hypot(lx - en.cx, ly - en.cy);
+            // Outside the footprint: match by nearest wall, not centroid, so an
+            // elongated or L-shaped building attaches labels to the right facade.
+            const d = pointToRingBoundaryDistance(lx, ly, en.ring);
             if (d < nearDist) {
               nearDist = d;
               nearBest = ei;
@@ -2225,40 +2459,69 @@ export function createStreetScene({ canvas } = {}) {
     const crossings = [];
     const maxPatches = isMobile ? 70 : 170;
 
-    for (const info of roadInfos) {
+    // Vertical layering (meters) keeps overlapping ground ribbons from
+    // z-fighting: minor < secondary < major < patches < lanes < crosswalks <
+    // pedestrian paths < raised sidewalks/curbs.
+    for (let ri = 0; ri < roadInfos.length; ri++) {
       try {
+        const info = roadInfos[ri];
         const { pts, width, half, ped, matKey, id } = info;
         if (ped) {
-          const geom = buildRibbonGeometry(pts, half, 0.085, 0.72, 0.72);
+          const pedSlot = Math.floor(hash01(`${ri}:${id}:py`) * 4) % 4;
+          const geom = buildRibbonGeometry(pts, half, 0.082 + pedSlot * 0.003, 0.72, 0.72);
           if (geom) pedGeoms.push(geom);
           continue;
         }
+        // Distinct surface height per road class plus a small per-road slot so
+        // same-class crossings never share a coplanar surface.
+        const roadSlot = Math.floor(hash01(`${ri}:${id}:ry`) * 6) % 6;
+        const roadBase = matKey === 'major' ? 0.048 : matKey === 'secondary' ? 0.030 : 0.012;
+        const surfaceY = roadBase + roadSlot * 0.003;
         // Road surface.
-        const geom = buildRibbonGeometry(pts, half, 0.03, 0.24, 0.24);
+        const geom = buildRibbonGeometry(pts, half, surfaceY, 0.24, 0.24);
         if (geom) {
           let entry = roadGroups.get(matKey);
           if (!entry) entry = { material: getAsphaltMaterial(matKey), geometries: [] };
           entry.geometries.push(geom);
           roadGroups.set(matKey, entry);
         }
-        // Raised sidewalk strips with vertical curb faces.
+        // Raised sidewalk strips with vertical curb faces. Clip each side's
+        // curb/sidewalk run so it stops before intersecting roads, their
+        // sidewalks, and road ends instead of bridging across intersections.
         for (const side of [-1, 1]) {
-          const offsetPts = offsetPolyline(pts, side * (half + 0.75));
-          const sw = offsetPts ? buildRibbonGeometry(offsetPts, 0.75, 0.14, 0.58, 0.52) : null;
-          if (sw) sidewalkGeoms.push(sw);
-          const curb = buildCurbGeometry(pts, half, 0.03, 0.14, side);
-          if (curb) sidewalkGeoms.push(curb);
+          const edgeLine = offsetPolyline(pts, side * half);
+          if (!edgeLine) continue;
+          const safeSidewalk = (e, n) => !nearRoad(e, n, ri, 1.7, false);
+          const runs = clipPolylineRuns(edgeLine, safeSidewalk, 1.5);
+          for (const run of runs) {
+            const curb = buildCurbEdgeGeometry(run, 0.0, 0.14, side);
+            if (curb) sidewalkGeoms.push(curb);
+            const swLine = offsetPolyline(run, side * 0.75);
+            const sw = swLine ? buildRibbonGeometry(swLine, 0.75, 0.14, 0.58, 0.52) : null;
+            if (sw) sidewalkGeoms.push(sw);
+          }
         }
-        // Lane markings.
+        // Lane markings (clipped near crossings so they stay crisp and never
+        // float across an intersecting road).
+        const laneY = surfaceY + 0.010;
         if (width >= 6.4) {
-          const dash = buildDashedRibbon(pts, 0.16, 2.6, 2.8, 0.042, hash01(id) * 4);
-          if (dash) laneYellowGeoms.push(dash);
+          const safeLane = (e, n) => !nearRoad(e, n, ri, 1.0, false);
+          const laneRuns = clipPolylineRuns(pts, safeLane, 2.0);
+          for (const run of laneRuns) {
+            const dash = buildDashedRibbon(run, 0.16, 2.6, 2.8, laneY, hash01(id) * 4);
+            if (dash) laneYellowGeoms.push(dash);
+          }
         }
         if (width >= 10.5) {
           for (const side of [-1, 1]) {
             const edge = offsetPolyline(pts, side * (half - 0.55));
-            const line = edge ? buildRibbonGeometry(edge, 0.065, 0.042, 1, 1) : null;
-            if (line) laneWhiteGeoms.push(line);
+            if (!edge) continue;
+            const safeEdge = (e, n) => !nearRoad(e, n, ri, 1.0, false);
+            const edgeRuns = clipPolylineRuns(edge, safeEdge, 2.0);
+            for (const run of edgeRuns) {
+              const line = buildRibbonGeometry(run, 0.065, laneY, 1, 1);
+              if (line) laneWhiteGeoms.push(line);
+            }
           }
         }
         // Asphalt repair patches.
@@ -2274,6 +2537,7 @@ export function createStreetScene({ canvas } = {}) {
             const pl = 2.0 + hash01(`${id}:pl:${j}`) * 4.5;
             const oe = sm.e + pE * (hash01(`${id}:po:${j}`) - 0.5) * width * 0.34;
             const on = sm.n + pN * (hash01(`${id}:po:${j}`) - 0.5) * width * 0.34;
+            if (nearRoad(oe, on, ri, 2.0, false)) continue;
             const corners = [
               [oe - sm.de * pl / 2 - pE * pw / 2, on - sm.dn * pl / 2 - pN * pw / 2],
               [oe + sm.de * pl / 2 - pE * pw / 2, on + sm.dn * pl / 2 - pN * pw / 2],
@@ -2287,7 +2551,7 @@ export function createStreetScene({ canvas } = {}) {
               shade * (warm ? 1.0 : 0.87),
               shade * (warm ? 0.97 : 0.9),
             );
-            patchQuads.push({ corners, y: 0.036, color });
+            patchQuads.push({ corners, y: surfaceY + 0.005, color });
           }
         }
       } catch {
@@ -2374,7 +2638,7 @@ export function createStreetScene({ canvas } = {}) {
         ]);
       }
     }
-    const crossGeom = groundQuadsGeometry(crosswalkQuads, 0.046, 0.4);
+    const crossGeom = groundQuadsGeometry(crosswalkQuads, 0.078, 0.4);
     if (crossGeom) laneWhiteGeoms.push(crossGeom);
 
     // Footprint occupancy grid for placing street furniture outside buildings.
@@ -2618,7 +2882,7 @@ export function createStreetScene({ canvas } = {}) {
         shape.closePath();
         const geom = new THREE.ShapeGeometry(shape, 1);
         geom.rotateX(-Math.PI / 2);
-        geom.translate(0, 0.05, 0);
+        geom.translate(0, 0.006, 0);
         scaleUv(geom, 1 / 5.5, 1 / 5.5);
         const tone = Math.floor(hash01(park?.id ?? ring.length) * 2);
         let entry = parkGroups.get(tone);
@@ -2651,7 +2915,7 @@ export function createStreetScene({ canvas } = {}) {
         shape.closePath();
         const geom = new THREE.ShapeGeometry(shape, 1);
         geom.rotateX(-Math.PI / 2);
-        geom.translate(0, 0.04, 0);
+        geom.translate(0, 0.004, 0);
         scaleUv(geom, 1 / 9, 1 / 9);
         waterGeoms.push(nonIndexedWithNormals(geom));
       } catch {
@@ -2731,7 +2995,7 @@ export function createStreetScene({ canvas } = {}) {
         if (!pts) continue;
         const raw = Number(waterway?.width);
         const width = clamp(Number.isFinite(raw) && raw > 0 ? raw : 8, 1.5, 48);
-        const geom = buildRibbonGeometry(pts, width / 2, 0.035, 0.12, 0.12);
+        const geom = buildRibbonGeometry(pts, width / 2, 0.008, 0.12, 0.12);
         if (geom) {
           const g = nonIndexedWithNormals(geom);
           const uv = g.getAttribute('uv');
@@ -2755,15 +3019,46 @@ export function createStreetScene({ canvas } = {}) {
       }
     }
 
-    // Trees (instanced PBR bark + leaf geometry).
+    // Trees (instanced PBR bark + leaf geometry). Skip spots inside buildings,
+    // on road surfaces, or crowded against another tree; cap total count.
     const trees = [];
     const maxTrees = isMobile ? 1000 : MAX_TREES;
+    const treeSpacing = 2.6;
+    const treeCell = 4;
+    const treeGrid = new Map();
+    const treeFits = (e, n) => {
+      if (isOccupied(e, n)) return false;
+      for (const [pe, pn] of [[0.7, 0], [-0.7, 0], [0, 0.7], [0, -0.7]]) {
+        if (isOccupied(e + pe, n + pn)) return false;
+      }
+      if (nearRoad(e, n, -1, 0.5, true)) return false;
+      const gx = Math.floor(e / treeCell);
+      const gy = Math.floor(n / treeCell);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const arr = treeGrid.get(`${gx + dx}:${gy + dy}`);
+          if (!arr) continue;
+          for (let k = 0; k < arr.length; k++) {
+            if (Math.hypot(arr[k][0] - e, arr[k][1] - n) < treeSpacing) return false;
+          }
+        }
+      }
+      return true;
+    };
     for (const tree of world.trees || []) {
       if (trees.length >= maxTrees) break;
       const e = Number(tree?.x);
       const n = Number(tree?.y);
       if (!Number.isFinite(e) || !Number.isFinite(n)) continue;
+      if (!treeFits(e, n)) continue;
       trees.push([e, n]);
+      const tk = `${Math.floor(e / treeCell)}:${Math.floor(n / treeCell)}`;
+      let arr = treeGrid.get(tk);
+      if (!arr) {
+        arr = [];
+        treeGrid.set(tk, arr);
+      }
+      arr.push([e, n]);
     }
     if (trees.length) {
       const count = trees.length;
@@ -2851,6 +3146,7 @@ export function createStreetScene({ canvas } = {}) {
         normal.offset.y = (elapsedMs / 1000) * 0.011;
       }
     }
+    skyDome.position.copy(camera.position);
     updateSunTarget();
   }
 
@@ -2878,12 +3174,18 @@ export function createStreetScene({ canvas } = {}) {
       renderer.shadowMap.needsUpdate = true;
       shadowDirty = false;
     }
+    skyDome.position.copy(camera.position);
     postfx.render(dt, elapsedMs);
   }
 
   function dispose() {
     if (disposed) return;
     disposed = true;
+    try {
+      hdriManager.abort?.();
+    } catch {
+      // Ignore abort failures during teardown.
+    }
     clearWorld();
     groundGeometry.dispose();
     for (const mat of materials.values()) mat.dispose();
@@ -2892,6 +3194,7 @@ export function createStreetScene({ canvas } = {}) {
     postfx.dispose();
     skyGeometry.dispose();
     skyMaterial.dispose();
+    scene.environment = null;
     scene.remove(ground, hemisphere, sun, sunTarget, fill, skyDome);
     sun.dispose?.();
     fill.dispose?.();

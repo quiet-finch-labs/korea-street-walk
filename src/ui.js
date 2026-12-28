@@ -205,6 +205,12 @@ const ARROW_ICON = `
 
 const STATUS_KINDS = new Set(['ok', 'warn', 'error']);
 const DEFAULT_SEARCH_ERROR = '검색에 실패했어요. 잠시 뒤 다시 시도해 주세요.';
+const DEFAULT_LOAD_ERROR = '지도 서버에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.';
+const DEFAULT_ERROR = '알 수 없는 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.';
+
+// Technical details (HTTP status, endpoint hosts, nested browser errors) belong
+// in the console only; the visible message must stay short and Korean.
+const TECHNICAL_MESSAGE_RE = /[(){}[\]]|https?:\/\/|\b(?:HTTP|Overpass|JSON|TypeError|NetworkError|AbortError|Failed to fetch|Load failed|timeout)\b/i;
 
 function makeSpan(className, text) {
   const el = document.createElement('span');
@@ -234,7 +240,31 @@ function parseFragment(markup) {
 
 function koreanMessage(err) {
   const message = err && typeof err.message === 'string' ? err.message.trim() : '';
-  return /[가-힣]/.test(message) ? message : '';
+  if (!/[가-힣]/.test(message)) return '';
+  if (TECHNICAL_MESSAGE_RE.test(message)) return '';
+  return message;
+}
+
+function sanitizeErrorMessage(message) {
+  const raw = message == null ? '' : String(message).trim();
+  if (!raw) return DEFAULT_ERROR;
+  if (!/[가-힣]/.test(raw)) return DEFAULT_LOAD_ERROR;
+  if (TECHNICAL_MESSAGE_RE.test(raw)) return DEFAULT_LOAD_ERROR;
+  return raw;
+}
+
+function focusElement(el) {
+  if (!el || typeof el.focus !== 'function') return false;
+  try {
+    el.focus({ preventScroll: true });
+  } catch {
+    try {
+      el.focus();
+    } catch {
+      return false;
+    }
+  }
+  return document.activeElement === el;
 }
 
 function geoErrorMessage(err) {
@@ -326,7 +356,68 @@ export function initUI(options = {}) {
   let locating = false;
   let sheetCollapsed = false;
   let lastFocus = null;
+  let pendingFocus = null;
   let toastTimer = 0;
+
+  /* ------------------------------ focus -------------------------------- */
+
+  function describeActiveElement() {
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) return null;
+    if (active.classList && active.classList.contains('landmark-card') && active.dataset.id != null) {
+      return { kind: 'landmark', id: active.dataset.id };
+    }
+    if (searchResults.contains(active)) return { kind: 'fallback' };
+    if (active === searchInput || searchForm.contains(active)) return { kind: 'search' };
+    return { kind: 'element', el: active };
+  }
+
+  function rememberFocus(fallback) {
+    pendingFocus = describeActiveElement() || fallback || null;
+  }
+
+  function captureFocusForLoad() {
+    if (pendingFocus) return;
+    pendingFocus = describeActiveElement();
+  }
+
+  function canReceiveFocus(el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    if (!document.contains(el) || el.hidden) return false;
+    if (typeof el.closest === 'function' && el.closest('[inert]')) return false;
+    let rects;
+    try {
+      rects = el.getClientRects();
+    } catch {
+      return false;
+    }
+    return Boolean(rects && rects.length > 0);
+  }
+
+  function restoreFocusAfterLoad() {
+    const target = pendingFocus;
+    pendingFocus = null;
+    if (!target) return;
+
+    if (target.kind === 'landmark') {
+      const card = cardById.get(String(target.id));
+      if (canReceiveFocus(card) && focusElement(card)) return;
+    } else if (target.kind === 'search') {
+      if (canReceiveFocus(searchInput) && focusElement(searchInput)) return;
+    } else if (target.kind === 'element') {
+      if (canReceiveFocus(target.el) && focusElement(target.el)) return;
+    }
+
+    // Removed search results / collapsed sheets leave no visible panel target;
+    // fall back to the map canvas, then to the live status line.
+    const scene = document.getElementById('scene');
+    if (scene) {
+      if (!scene.hasAttribute('tabindex')) scene.setAttribute('tabindex', '-1');
+      if (focusElement(scene)) return;
+    }
+    if (!statusLine.hasAttribute('tabindex')) statusLine.setAttribute('tabindex', '-1');
+    focusElement(statusLine);
+  }
 
   /* ----------------------------- landmarks ----------------------------- */
 
@@ -349,6 +440,7 @@ export function initUI(options = {}) {
   }
 
   function pickLandmark(id) {
+    rememberFocus({ kind: 'landmark', id: String(id) });
     setActiveLandmark(id);
     clearSearchResults();
     collapseSheetIfMobile();
@@ -449,6 +541,7 @@ export function initUI(options = {}) {
       }
 
       button.addEventListener('click', () => {
+        rememberFocus({ kind: 'fallback' });
         clearSearchResults();
         if (pick) pick(result);
       });
@@ -467,6 +560,7 @@ export function initUI(options = {}) {
 
   function handleResultPick(result) {
     if (!result) return;
+    if (!pendingFocus) rememberFocus({ kind: 'fallback' });
     if (result.name) searchInput.value = String(result.name);
     searchInput.blur();
     collapseSheetIfMobile();
@@ -540,6 +634,7 @@ export function initUI(options = {}) {
             toast('현재 위치를 가져오지 못했어요.');
             return;
           }
+          rememberFocus({ kind: 'element', el: locBtn });
           collapseSheetIfMobile();
           if (typeof onCoord === 'function') onCoord(lat, lon);
         },
@@ -590,12 +685,14 @@ export function initUI(options = {}) {
   function setLoading(showing, message) {
     const on = Boolean(showing);
     if (on) {
+      captureFocusForLoad();
       if (typeof message === 'string' && message.trim()) loadingMsg.textContent = message;
       errorBox.hidden = true;
     }
     loadingOverlay.classList.toggle('is-hidden', !on);
     loadingOverlay.setAttribute('aria-hidden', on ? 'false' : 'true');
     syncBackgroundInert();
+    if (!on) restoreFocusAfterLoad();
   }
 
   function setReady(info) {
@@ -613,14 +710,12 @@ export function initUI(options = {}) {
     loadingOverlay.classList.add('is-hidden');
     loadingOverlay.setAttribute('aria-hidden', 'true');
     syncBackgroundInert();
-    errorMsg.textContent =
-      message == null || message === ''
-        ? '알 수 없는 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.'
-        : String(message);
+    pendingFocus = null;
+    errorMsg.textContent = sanitizeErrorMessage(message);
     errorBox.hidden = false;
     expandSheetIfMobile();
     panelBody.scrollTop = panelBody.scrollHeight;
-    try { errorRetry.focus({ preventScroll: true }); } catch { errorRetry.focus(); }
+    focusElement(errorRetry);
   }
 
   function toast(text) {
@@ -643,6 +738,7 @@ export function initUI(options = {}) {
   }
 
   errorRetry.addEventListener('click', () => {
+    rememberFocus({ kind: 'fallback' });
     errorBox.hidden = true;
     if (typeof onRetry === 'function') onRetry();
   });
@@ -702,7 +798,7 @@ export function initUI(options = {}) {
 
   function showWelcome() {
     if (!welcomeBackdrop.hidden) {
-      welcomeStart.focus({ preventScroll: true });
+      if (!focusElement(welcomeStart)) focusElement(welcomeClose);
       return;
     }
     lastFocus =
@@ -711,9 +807,7 @@ export function initUI(options = {}) {
         : null;
     welcomeBackdrop.hidden = false;
     syncBackgroundInert();
-    window.requestAnimationFrame(() => {
-      if (!welcomeBackdrop.hidden) welcomeStart.focus({ preventScroll: true });
-    });
+    if (!focusElement(welcomeStart)) focusElement(welcomeClose);
   }
 
   function hideWelcome() {
@@ -722,6 +816,12 @@ export function initUI(options = {}) {
     syncBackgroundInert();
     if (lastFocus && document.contains(lastFocus) && typeof lastFocus.focus === 'function') {
       lastFocus.focus({ preventScroll: true });
+    } else if (welcomeBackdrop.contains(document.activeElement)) {
+      try {
+        document.activeElement.blur();
+      } catch {
+        // Ignore blur failures on detached or non-blurrable elements.
+      }
     }
     lastFocus = null;
   }

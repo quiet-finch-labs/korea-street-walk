@@ -1,2 +1,22 @@
 Claude Code doesn't recognize the model "deepseek/deepseek-v4.1-flash-eco", so it assumes a context window of 1m tokens. Update Claude Code, or see https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id to set the window.
 [claude-code:unrecognized_model] {"model":"deepseek/deepseek-v4.1-flash-eco","query_source":"sdk"}
+Implemented all four fixes in `src/textures.js` only:
+
+1. **ORM layering (P2-2)**
+   - `drawWindow`: ORM now painted frame ring → glass → blinds → curtains → mullions, matching albedo order; full frame perimeter gets explicit frame roughness/metalness on all four sides.
+   - `drawShopGlass` / `drawShopDoor`: explicit ORM for full frame rings, glass, mullions/transoms, door panels, and handles; no wall ORM inherited on missing edges.
+
+2. **Sign atlas content**
+   - Replaced mismatched words/subs with 32 sensible Korean/English pairs (`부동산/REALTY`, `약국/PHARMACY`, `편의점/24H`, etc.).
+   - Added 24 curated color themes (red, blue, green, orange, pink, black-on-yellow, white-on-color, cream/dark), varied weights/serif faces, and six horizontal shapes (wide, split, square, banner, panel, pill) plus vertical variants. Removed invented “SINCE 2014”/HONGDAE-style text.
+   - OSM label atlas keeps real names with only `OPEN` or no subtitle.
+
+3. **2x2 facade atlas cell guards**
+   - Added `padCellEdges()` replicating each cell’s inner edge pixel bands outward over a 6px guard band on albedo, height, and ORM.
+   - `heightToNormalCanvas` now accepts atlas metadata and clamps normal sampling within each cell, preventing cross-variant normal bleeding; also optimized the loop.
+
+4. **Storefront/facade polish**
+   - Four storefront variants now have distinct frame materials/finishes, glass tints, door styles (including a double glass door), warm interior lighting colors, ceiling strips, pendant lamps, shelf palettes/counters, posters, plinths, and fabric awnings with height/ORM.
+   - Existing exported API shapes and atlas dimensions unchanged.
+
+Verified: `node --check src/textures.js`, `npm test` (26/26 passing), `npx vite build --outDir /tmp/vite-check --emptyOutDir` succeeded, and only `src/textures.js` was modified.

@@ -1,21 +1,13 @@
 Claude Code doesn't recognize the model "deepseek/deepseek-v4.1-flash-eco", so it assumes a context window of 1m tokens. Update Claude Code, or see https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id to set the window.
 [claude-code:unrecognized_model] {"model":"deepseek/deepseek-v4.1-flash-eco","query_source":"sdk"}
-Implemented all requested post-processing fixes in `src/postfx.js`:
+Done — only `src/postfx.js` changed.
 
-- **P1-1 mobile/VRAM**:
-  - Composer ping-pong targets now use `depthBuffer:false, stencilBuffer:false`.
-  - TAA history target uses `depthBuffer:false, stencilBuffer:false`.
-  - SSR quad-only targets (`ssrRenderTarget`, blur targets, `prevRenderTarget`) use no depth/stencil.
-  - SSR normal/metalness targets are resized to match `resolutionScale` (and re-synced after resizes / `SSRPass.setSize`), while beauty/depth stay full-res.
-  - Motion blur pass is disabled on mobile.
-- **P1-2 SSR HDR intermediates**: SSR result/blur/accumulation targets upgraded to `HalfFloatType` when float/half-float color buffers are supported; safe fallback retained otherwise.
-- **P2-1 TAA far/sky history**: Removed the far/sky history skip. Far pixels reproject via the finite far plane and blend history clamped to the 3×3 neighborhood, with static-UV clamped fallback for degenerate projections.
-- **P2-3 TAA clamp**: Unified HDR clamp to `TAA_MAX_HDR = 64.0` for current and history samples; NaN/Inf sanitization retained.
-- **P2-6/P2-7/P2-8**:
-  - Reused a hoisted `THREE.Color` temporary in the render loop.
-  - SSR `cameraNear`/`cameraFar` (SSR + depth render material) update every frame.
-  - Shader patches now verify patterns, warn when absent, and only set `needsUpdate` when actually patched.
-  - `setSSRSelects` avoids forcing shader recompiles when `SELECTIVE` is unchanged.
-- **P2-5 fallback**: Preserved safe 8-bit fallback path with explicit comments; no additional linear HDR clipping introduced beyond the unavoidable renderability fallback.
+Summary of fixes:
+- **P1-1 mobile/VRAM**: Composer ping-pong and TAA history targets now use `depthBuffer:false, stencilBuffer:false`; SSR quad/blur targets likewise. Mobile SSR normal/metalness targets run at half-res with 8-bit normalized format (beauty/depth still full-res). Motion blur pass is disabled on mobile while remaining in the pass order.
+- **P1-2 SSR HDR**: SSR result/blur/accumulation targets are switched to `HalfFloatType` when float/half-float color buffers are supported, with guarded extension detection and an intact 8-bit fallback.
+- **P2-1 TAA far/sky**: Removed the far/sky history skip; sky pixels reproject through the far-plane point, blend variance-clipped history, and fall back to same-pixel clamped history on degenerate reprojection.
+- **P2-3 TAA clamp**: Unified current/history/neighborhood HDR clamp via single `TAA_MAX_HDR = 64.0`; NaN/Inf sanitization retained.
+- **P2-6/P2-7/P2-8**: Hoisted the per-frame clear-color temporary; SSR near/far uniforms update every frame for both SSR and depth materials; shader patches verify patterns and warn when missing; selective SSR updates avoid redundant `needsUpdate`; dispose flow preserved.
+- **P2-5**: Documented the unavoidable 8-bit fallback clipping and strengthened extension detection so HDR targets are used wherever renderable.
 
-Pass order remains SSR → AO → TAA → MotionBlur → Bloom → Grade → Output. `node --check src/postfx.js` passed and `npm test` reports 26/26 passing.
+Pass order remains SSR → AO → TAA → MotionBlur → Bloom → Grade → Output. `node --check src/postfx.js`, `npm test` (26/26), and a temporary `/tmp` Vite build all pass.

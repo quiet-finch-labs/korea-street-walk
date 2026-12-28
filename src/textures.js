@@ -37,18 +37,45 @@ function orm(roughness, metalness) {
   return `rgb(255,${r},${m})`;
 }
 
-function heightToNormalCanvas(heightCanvas, strength = 2.2) {
+function heightToNormalCanvas(heightCanvas, strength = 2.2, atlas = null) {
   const w = heightCanvas.width;
   const h = heightCanvas.height;
   const src = heightCanvas.getContext('2d').getImageData(0, 0, w, h).data;
   const out = makeCanvas(w, h);
   const ctx = out.getContext('2d');
   const image = ctx.createImageData(w, h);
-  const at = (x, y) => src[((((y + h) % h) * w + ((x + w) % w)) * 4)];
+  const cols = atlas?.cols || 1;
+  const rows = atlas?.rows || 1;
+  const cw = w / cols;
+  const ch = h / rows;
+  const wrap = (v, n) => ((v % n) + n) % n;
   for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    const row = Math.min(rows - 1, Math.floor(y / ch));
+    const y0 = atlas ? Math.floor(row * ch) : 0;
+    const y1 = atlas ? Math.floor((row + 1) * ch) - 1 : h - 1;
+    const ymOff = Math.max(y0, y - 1) * w;
+    const ypOff = Math.min(y1, y + 1) * w;
     for (let x = 0; x < w; x++) {
-      const dx = (at(x + 1, y) - at(x - 1, y)) / 255;
-      const dy = (at(x, y + 1) - at(x, y - 1)) / 255;
+      let dx, dy;
+      if (atlas) {
+        // Facade atlas: never sample across cell boundaries, so each variant's
+        // normal map stays self-contained and does not bleed from its neighbor.
+        const col = Math.min(cols - 1, Math.floor(x / cw));
+        const x0 = Math.floor(col * cw);
+        const x1 = Math.floor((col + 1) * cw) - 1;
+        const xm = Math.max(x0, x - 1);
+        const xp = Math.min(x1, x + 1);
+        dx = (src[(rowOff + xp) * 4] - src[(rowOff + xm) * 4]) / 255;
+        dy = (src[(ypOff + x) * 4] - src[(ymOff + x) * 4]) / 255;
+      } else {
+        const xp = wrap(x + 1, w);
+        const xm = wrap(x - 1, w);
+        const yp = wrap(y + 1, h);
+        const ym = wrap(y - 1, h);
+        dx = (src[(rowOff + xp) * 4] - src[(rowOff + xm) * 4]) / 255;
+        dy = (src[(yp * w + x) * 4] - src[(ym * w + x) * 4]) / 255;
+      }
       let nx = -dx * strength;
       let ny = dy * strength;
       let nz = 1;
@@ -327,6 +354,14 @@ function drawWindow(c, x, y, w, hgt, opts = {}) {
   }
   a.restore();
 
+  // ORM layering matches albedo order: frame -> glass -> blinds -> curtains ->
+  // mullions, so blinds/curtains are never overwritten by the glass ORM and the
+  // full frame ring gets explicit metal/roughness on all four sides.
+  o.fillStyle = orm(0.46, 0.38);
+  o.fillRect(x - fw, y - fw, w + 2 * fw, hgt + 2 * fw);
+  o.fillStyle = orm(0.08, 0.65);
+  o.fillRect(x, y, w, hgt);
+
   // Blinds
   if (opts.blinds) {
     const bh = hgt * (0.26 + (opts.blindDepth ?? 0.2) * 0.25);
@@ -366,8 +401,17 @@ function drawWindow(c, x, y, w, hgt, opts = {}) {
     const my = y + (hgt * j) / (mullionsY + 1);
     a.fillRect(x, my - fw / 2, w, fw - 1);
   }
+  o.fillStyle = orm(0.46, 0.38);
+  for (let i = 1; i <= mullionsX; i++) {
+    const mx = x + (w * i) / (mullionsX + 1);
+    o.fillRect(mx - fw / 2, y, fw - 1, hgt);
+  }
+  for (let j = 1; j <= mullionsY; j++) {
+    const my = y + (hgt * j) / (mullionsY + 1);
+    o.fillRect(x, my - fw / 2, w, fw - 1);
+  }
 
-  // Height + ORM
+  // Height
   h.fillStyle = 'rgb(54,54,54)';
   h.fillRect(x, y, w, hgt);
   h.fillStyle = 'rgb(208,208,208)';
@@ -385,11 +429,6 @@ function drawWindow(c, x, y, w, hgt, opts = {}) {
     h.fillStyle = 'rgb(196,196,196)';
     h.fillRect(x, my - fw / 2, w, fw - 1);
   }
-  o.fillStyle = orm(0.08, 0.65);
-  o.fillRect(x, y, w, hgt);
-  o.fillStyle = orm(0.46, 0.38);
-  o.fillRect(x - fw, y - fw, w + 2 * fw, fw);
-  o.fillRect(x - fw, y + hgt, w + 2 * fw, fw);
 
   // Sill + shadow
   if (opts.sill !== false) {
@@ -945,6 +984,23 @@ function drawFacadeCell(style, variant, rng) {
   return c;
 }
 
+const CELL_PAD = 6;
+
+// Inset guard band: replicate the pixel row/column just inside the cell edge
+// outward over the outer CELL_PAD pixels. Because the facade shader tiles each
+// cell with fract(), bilinear filtering at a cell boundary otherwise samples
+// the neighboring variant's texels; the replicated border keeps each cell's
+// edge colors and lines self-contained (applied identically to albedo/height/ORM).
+function padCellEdges(canvas, pad = CELL_PAD) {
+  const ctx = canvas.getContext('2d');
+  // Stretch the first inner row/column outward to fill the guard band. Sides
+  // first, then top/bottom so the corners pick up the already-padded edge.
+  ctx.drawImage(canvas, pad, 0, 1, SIZE, 0, 0, pad, SIZE);
+  ctx.drawImage(canvas, SIZE - pad - 1, 0, 1, SIZE, SIZE - pad, 0, pad, SIZE);
+  ctx.drawImage(canvas, 0, pad, SIZE, 1, 0, 0, SIZE, pad);
+  ctx.drawImage(canvas, 0, SIZE - pad - 1, SIZE, 1, 0, SIZE - pad, SIZE, pad);
+}
+
 function createFacadeAtlas(style) {
   const W = SIZE * FACADE_COLS;
   const H = SIZE * FACADE_ROWS;
@@ -957,6 +1013,9 @@ function createFacadeAtlas(style) {
   for (let variant = 0; variant < FACADE_COLS * FACADE_ROWS; variant++) {
     const rng = makeRng(style.charCodeAt(0) * 733 + style.length * 59 + variant * 1013 + 7);
     const cell = drawFacadeCell(style, variant, rng);
+    padCellEdges(cell.A);
+    padCellEdges(cell.H);
+    padCellEdges(cell.O);
     const col = variant % FACADE_COLS;
     const row = Math.floor(variant / FACADE_COLS);
     a.drawImage(cell.A, col * SIZE, row * SIZE);
@@ -968,7 +1027,7 @@ function createFacadeAtlas(style) {
     albedo: A,
     height: Hc,
     orm: O,
-    normalCanvas: heightToNormalCanvas(Hc, strength),
+    normalCanvas: heightToNormalCanvas(Hc, strength, { cols: FACADE_COLS, rows: FACADE_ROWS }),
   };
 }
 
@@ -977,23 +1036,46 @@ function createFacadeAtlas(style) {
 // glow, doors, frames). Signboards are separate shared atlas quads in scene.js.
 // ---------------------------------------------------------------------------
 
-function drawShopGlass(a, h, o, e, x, y, w, hgt, rng, { warm = true, shelf = true } = {}) {
-  a.fillStyle = '#2e3336';
+function drawShopGlass(a, h, o, e, x, y, w, hgt, rng, opts = {}) {
+  const {
+    warm = true,
+    shelf = true,
+    frame = '#2e3336',
+    frameHi = '#5b6368',
+    frameRough = 0.44,
+    frameMetal = 0.4,
+    glass = ['#7f9cb4', '#4d6a82', '#2c4052'],
+    warmColors = ['rgba(246,214,154,0.78)', 'rgba(205,140,76,0.55)', 'rgba(78,50,30,0.62)'],
+    emissiveWarm = ['rgba(255,222,164,0.92)', 'rgba(228,158,86,0.55)', 'rgba(120,74,38,0.2)'],
+    shelfGap = 26,
+    shelfPalette = ['rgba(232,196,142,0.75)', 'rgba(196,98,74,0.65)', 'rgba(238,232,218,0.65)', 'rgba(110,146,118,0.6)'],
+    lamps = false,
+    poster = true,
+    transom = false,
+  } = opts;
+
+  // Frame (full ring) + glass
+  a.fillStyle = frame;
   a.fillRect(x - 5, y - 5, w + 10, hgt + 10);
+  a.fillStyle = frameHi;
+  a.fillRect(x - 5, y - 5, w + 10, 2);
+  a.fillRect(x - 5, y - 5, 2, hgt + 10);
   const g = a.createLinearGradient(0, y, 0, y + hgt);
-  g.addColorStop(0, '#7f9cb4');
-  g.addColorStop(0.48, '#4d6a82');
-  g.addColorStop(1, '#2c4052');
+  g.addColorStop(0, glass[0]);
+  g.addColorStop(0.48, glass[1]);
+  g.addColorStop(1, glass[2]);
   a.fillStyle = g;
   a.fillRect(x, y, w, hgt);
   if (warm) {
     const wg = a.createLinearGradient(0, y, 0, y + hgt);
-    wg.addColorStop(0, 'rgba(246,214,154,0.78)');
-    wg.addColorStop(0.5, 'rgba(205,140,76,0.55)');
-    wg.addColorStop(1, 'rgba(78,50,30,0.62)');
+    wg.addColorStop(0, warmColors[0]);
+    wg.addColorStop(0.5, warmColors[1]);
+    wg.addColorStop(1, warmColors[2]);
     a.fillStyle = wg;
     a.fillRect(x, y, w, hgt);
   }
+  const bars = w > 140 ? [x + w / 3, x + (2 * w) / 3] : w > 58 ? [x + w / 2] : [];
+  const transomY = transom ? y + hgt * 0.2 : null;
   a.save();
   a.beginPath();
   a.rect(x, y, w, hgt);
@@ -1010,106 +1092,326 @@ function drawShopGlass(a, h, o, e, x, y, w, hgt, rng, { warm = true, shelf = tru
   a.closePath();
   a.fill();
   a.globalAlpha = 1;
+  // Warm ceiling light strips / hanging lamps
+  if (warm) {
+    a.fillStyle = 'rgba(255,246,220,0.42)';
+    const strips = Math.max(1, Math.round(w / 80));
+    for (let i = 0; i < strips; i++) {
+      const lw = w / (strips * 2);
+      a.fillRect(x + ((i + 0.5) * w) / strips - lw / 2, y + 5, lw, 4);
+    }
+  }
+  if (lamps) {
+    for (let lx = x + w * 0.28; lx < x + w - 12; lx += w * 0.44) {
+      a.strokeStyle = 'rgba(30,26,22,0.55)';
+      a.lineWidth = 1.4;
+      a.beginPath(); a.moveTo(lx, y); a.lineTo(lx, y + 22); a.stroke();
+      a.fillStyle = 'rgba(255,232,184,0.85)';
+      a.beginPath(); a.arc(lx, y + 25, 5.5, 0, Math.PI * 2); a.fill();
+      a.fillStyle = 'rgba(60,44,28,0.75)';
+      a.fillRect(lx - 6, y + 18, 12, 3);
+    }
+  }
   // Interior shelves / posters / counter
   if (shelf) {
-    a.fillStyle = 'rgba(60,38,22,0.42)';
-    for (let sy = y + hgt * 0.36; sy < y + hgt - 8; sy += 26) {
+    const shelfBase = warm ? 'rgba(60,38,22,0.42)' : 'rgba(40,48,52,0.38)';
+    a.fillStyle = shelfBase;
+    for (let sy = y + hgt * 0.36; sy < y + hgt - 8; sy += shelfGap) {
       a.fillRect(x + 6, sy, w - 12, 3);
       for (let px = x + 10; px < x + w - 16; px += 14 + rng() * 10) {
         const ph = 8 + rng() * 12;
-        const colors = ['rgba(232,196,142,0.75)', 'rgba(196,98,74,0.65)', 'rgba(238,232,218,0.65)', 'rgba(110,146,118,0.6)'];
-        a.fillStyle = colors[Math.floor(rng() * colors.length)];
+        a.fillStyle = shelfPalette[Math.floor(rng() * shelfPalette.length)];
         a.fillRect(px, sy - ph, 8 + rng() * 5, ph);
       }
-      a.fillStyle = 'rgba(60,38,22,0.42)';
+      a.fillStyle = shelfBase;
     }
     a.fillStyle = 'rgba(40,28,20,0.34)';
     a.fillRect(x, y + hgt * 0.82, w, hgt * 0.18);
+    // Counter / register silhouette
+    a.fillStyle = 'rgba(32,24,18,0.4)';
+    const cx = x + w * (0.55 + rng() * 0.2);
+    a.fillRect(cx, y + hgt * 0.68, w * 0.18, hgt * 0.14);
+    a.fillRect(cx + w * 0.04, y + hgt * 0.62, w * 0.09, hgt * 0.07);
   }
   // Poster / menu block
-  a.fillStyle = 'rgba(246,236,212,0.55)';
-  a.fillRect(x + w * 0.1, y + hgt * 0.1, w * 0.2, hgt * 0.22);
-  a.fillStyle = 'rgba(196,72,58,0.5)';
-  a.fillRect(x + w * 0.12, y + hgt * 0.14, w * 0.16, hgt * 0.06);
+  if (poster && rng() > 0.15) {
+    a.fillStyle = 'rgba(246,236,212,0.55)';
+    a.fillRect(x + w * 0.1, y + hgt * 0.1, w * 0.2, hgt * 0.22);
+    a.fillStyle = shelfPalette[0];
+    a.fillRect(x + w * 0.12, y + hgt * 0.14, w * 0.16, hgt * 0.06);
+  }
   a.restore();
-  // Frame bars
-  a.strokeStyle = '#2e3336';
+  // Frame bars over glass (all sides + mullions + optional transom)
+  a.strokeStyle = frame;
   a.lineWidth = 6;
   a.strokeRect(x - 2, y - 2, w + 4, hgt + 4);
-  if (w > 90) {
-    a.fillStyle = '#2e3336';
-    a.fillRect(x + w / 2 - 3, y, 6, hgt);
-  }
-  // Height / ORM
+  a.fillStyle = frame;
+  for (const bx of bars) a.fillRect(bx - 3, y, 6, hgt);
+  if (transomY !== null) a.fillRect(x, transomY - 3, w, 6);
+  // Height
   h.fillStyle = 'rgb(54,54,54)';
   h.fillRect(x, y, w, hgt);
   h.fillStyle = 'rgb(212,212,212)';
-  h.fillRect(x - 5, y - 5, w + 10, 5);
-  h.fillRect(x - 5, y - 5, 5, hgt + 10);
-  h.fillRect(x + w, y - 5, 5, hgt + 10);
-  h.fillRect(x - 5, y + hgt, w + 10, 5);
-  h.fillRect(x + w / 2 - 3, y, 6, hgt);
+  const fw = 5;
+  h.fillRect(x - fw, y - fw, w + 2 * fw, fw);
+  h.fillRect(x - fw, y - fw, fw, hgt + 2 * fw);
+  h.fillRect(x + w, y - fw, fw, hgt + 2 * fw);
+  h.fillRect(x - fw, y + hgt, w + 2 * fw, fw);
+  for (const bx of bars) h.fillRect(bx - 3, y, 6, hgt);
+  if (transomY !== null) h.fillRect(x, transomY - 3, w, 6);
+  // ORM: explicit values for the full frame ring, glass and mullions.
+  o.fillStyle = orm(frameRough, frameMetal);
+  o.fillRect(x - fw, y - fw, w + 2 * fw, hgt + 2 * fw);
   o.fillStyle = orm(0.09, 0.62);
   o.fillRect(x, y, w, hgt);
-  o.fillStyle = orm(0.44, 0.4);
-  o.fillRect(x - 5, y - 5, w + 10, 5);
-  o.fillRect(x - 5, y - 5, 5, hgt + 10);
+  o.fillStyle = orm(frameRough, frameMetal);
+  for (const bx of bars) o.fillRect(bx - 3, y, 6, hgt);
+  if (transomY !== null) o.fillRect(x, transomY - 3, w, 6);
   // Emissive warm interior
   if (e) {
-    const eg = e.createLinearGradient(0, y, 0, y + hgt);
-    eg.addColorStop(0, 'rgba(255,222,164,0.92)');
-    eg.addColorStop(0.55, 'rgba(228,158,86,0.55)');
-    eg.addColorStop(1, 'rgba(120,74,38,0.2)');
-    e.fillStyle = eg;
-    e.fillRect(x, y, w, hgt);
-    e.fillStyle = 'rgba(40,20,6,0.36)';
-    for (let sy = y + hgt * 0.36; sy < y + hgt - 8; sy += 26) {
-      e.fillRect(x + 6, sy, w - 12, 3);
+    if (warm) {
+      const eg = e.createLinearGradient(0, y, 0, y + hgt);
+      eg.addColorStop(0, emissiveWarm[0]);
+      eg.addColorStop(0.55, emissiveWarm[1]);
+      eg.addColorStop(1, emissiveWarm[2]);
+      e.fillStyle = eg;
+      e.fillRect(x, y, w, hgt);
+      e.fillStyle = 'rgba(40,20,6,0.36)';
+      for (let sy = y + hgt * 0.36; sy < y + hgt - 8; sy += shelfGap) {
+        e.fillRect(x + 6, sy, w - 12, 3);
+      }
+      e.fillStyle = 'rgba(255,246,220,0.6)';
+      const strips = Math.max(1, Math.round(w / 80));
+      for (let i = 0; i < strips; i++) {
+        const lw = w / (strips * 2);
+        e.fillRect(x + ((i + 0.5) * w) / strips - lw / 2, y + 5, lw, 4);
+      }
+    } else {
+      e.fillStyle = 'rgba(150,176,196,0.14)';
+      e.fillRect(x, y, w, hgt);
     }
     e.fillStyle = 'rgba(18,16,14,0.85)';
     e.fillRect(x - 6, y - 6, 6, hgt + 12);
     e.fillRect(x + w, y - 6, 6, hgt + 12);
-    e.fillRect(x + w / 2 - 3, y - 6, 6, hgt + 12);
+    for (const bx of bars) e.fillRect(bx - 3, y - 6, 6, hgt + 12);
+    if (transomY !== null) e.fillRect(x, transomY - 3, w, 6);
   }
 }
 
-function drawShopDoor(a, h, o, e, x, top, w, rng) {
+function drawShopAwning(a, h, o, x, y, w, hgt, colors, rng) {
+  const seg = 14;
+  const bodyH = Math.max(3, hgt - 5);
+  for (let sx = x, i = 0; sx < x + w - 0.5; sx += seg, i++) {
+    const sw = Math.min(seg, x + w - sx);
+    a.fillStyle = colors[i % colors.length];
+    a.fillRect(sx, y, sw, bodyH);
+    a.beginPath();
+    a.arc(sx + sw / 2, y + bodyH, sw / 2, 0, Math.PI);
+    a.fill();
+  }
+  // Shading + valance shadow
+  const sg = a.createLinearGradient(0, y, 0, y + hgt);
+  sg.addColorStop(0, 'rgba(255,255,255,0.2)');
+  sg.addColorStop(0.4, 'rgba(255,255,255,0)');
+  sg.addColorStop(1, 'rgba(0,0,0,0.24)');
+  a.fillStyle = sg;
+  a.fillRect(x, y, w, hgt);
+  a.fillStyle = 'rgba(28,22,16,0.3)';
+  a.fillRect(x, y + hgt, w, 4);
+  a.fillStyle = 'rgba(255,255,255,0.14)';
+  a.fillRect(x, y, w, 2);
+  // Height / ORM: cloth awning raised off the wall, matte fabric.
+  h.fillStyle = 'rgb(206,206,206)';
+  h.fillRect(x, y, w, hgt);
+  o.fillStyle = orm(0.88, 0);
+  o.fillRect(x, y, w, hgt + 4);
+  void rng;
+}
+
+function drawShopDoor(a, h, o, e, x, top, w, rng, opts = {}) {
   const bottom = 236;
   const hgt = bottom - top;
-  a.fillStyle = '#2e3336';
-  a.fillRect(x - 4, top - 4, w + 8, hgt + 6);
+  const {
+    frame = '#2e3336',
+    frameHi = '#5b6368',
+    frameRough = 0.44,
+    frameMetal = 0.4,
+    glass = ['#86a4ba', '#506f88', '#34495c'],
+    glassRough = 0.13,
+    glassMetal = 0.5,
+    panel = '#4a5054',
+    handle = '#c9b27a',
+    double = false,
+    warm = true,
+  } = opts;
+
   const glassTop = top + 6;
-  const glassH = hgt * 0.62;
-  const g = a.createLinearGradient(0, glassTop, 0, glassTop + glassH);
-  g.addColorStop(0, '#86a4ba');
-  g.addColorStop(0.5, '#506f88');
-  g.addColorStop(1, '#34495c');
-  a.fillStyle = g;
-  a.fillRect(x + 4, glassTop, w - 8, glassH);
-  a.fillStyle = 'rgba(240,206,150,0.35)';
-  a.fillRect(x + 4, glassTop, w - 8, glassH);
-  // Lower door panel
-  a.fillStyle = '#4a5054';
-  a.fillRect(x + 4, glassTop + glassH + 3, w - 8, hgt - glassH - 12);
-  a.fillStyle = 'rgba(255,255,255,0.08)';
-  a.fillRect(x + 8, glassTop + glassH + 8, w - 16, 4);
-  // Handle
-  a.fillStyle = '#c9b27a';
-  a.fillRect(x + w - 16, glassTop + glassH * 0.72, 4, 22);
-  h.fillStyle = 'rgb(70,70,70)';
-  h.fillRect(x + 4, glassTop, w - 8, glassH);
+  const glassH = hgt * (double ? 0.56 : 0.62);
+  const innerX = x + 4;
+  const innerW = w - 8;
+  const gap = double ? 5 : 0;
+  const leaves = double ? 2 : 1;
+  const leafW = (innerW - gap * (leaves - 1)) / leaves;
+  const panelY = glassTop + glassH + 3;
+  const panelH = hgt - glassH - 12;
+
+  // Frame slab
+  a.fillStyle = frame;
+  a.fillRect(x - 4, top - 4, w + 8, hgt + 6);
+  a.fillStyle = frameHi;
+  a.fillRect(x - 4, top - 4, w + 8, 2);
+  a.fillRect(x - 4, top - 4, 2, hgt + 6);
+  if (double) a.fillRect(innerX + leafW, top - 4, gap, hgt + 6);
+
+  for (let l = 0; l < leaves; l++) {
+    const lx = innerX + l * (leafW + gap);
+    const g = a.createLinearGradient(0, glassTop, 0, glassTop + glassH);
+    g.addColorStop(0, glass[0]);
+    g.addColorStop(0.5, glass[1]);
+    g.addColorStop(1, glass[2]);
+    a.fillStyle = g;
+    a.fillRect(lx, glassTop, leafW, glassH);
+    if (warm) {
+      const wg = a.createLinearGradient(0, glassTop, 0, glassTop + glassH);
+      wg.addColorStop(0, 'rgba(248,216,156,0.44)');
+      wg.addColorStop(1, 'rgba(110,72,40,0.3)');
+      a.fillStyle = wg;
+      a.fillRect(lx, glassTop, leafW, glassH);
+    }
+    // Lower door panel
+    a.fillStyle = panel;
+    a.fillRect(lx, panelY, leafW, panelH);
+    a.fillStyle = 'rgba(255,255,255,0.08)';
+    a.fillRect(lx + 3, panelY + 4, Math.max(2, leafW - 6), 4);
+    // Handle
+    const hx = double ? (l === 0 ? lx + leafW - 12 : lx + 8) : lx + leafW - 12;
+    a.fillStyle = handle;
+    a.fillRect(hx, glassTop + glassH * 0.72, 4, 22);
+  }
+
+  // Height: frame ring, glass recessed, panel mid, handle raised
   h.fillStyle = 'rgb(196,196,196)';
   h.fillRect(x - 4, top - 4, w + 8, 5);
   h.fillRect(x - 4, top - 4, 5, hgt + 6);
-  o.fillStyle = orm(0.13, 0.5);
-  o.fillRect(x + 4, glassTop, w - 8, glassH);
-  if (e) {
-    e.fillStyle = 'rgba(255,208,140,0.52)';
-    e.fillRect(x + 4, glassTop, w - 8, glassH);
+  h.fillRect(x + w - 1, top - 4, 5, hgt + 6);
+  h.fillRect(x - 4, bottom - 3, w + 8, 5);
+  if (double) h.fillRect(innerX + leafW, top - 4, gap, hgt + 6);
+  h.fillStyle = 'rgb(70,70,70)';
+  for (let l = 0; l < leaves; l++) {
+    const lx = innerX + l * (leafW + gap);
+    h.fillRect(lx, glassTop, leafW, glassH);
   }
+  h.fillStyle = 'rgb(150,150,150)';
+  for (let l = 0; l < leaves; l++) {
+    const lx = innerX + l * (leafW + gap);
+    h.fillRect(lx, panelY, leafW, panelH);
+  }
+  h.fillStyle = 'rgb(214,214,214)';
+  for (let l = 0; l < leaves; l++) {
+    const lx = innerX + l * (leafW + gap);
+    const hx = double ? (l === 0 ? lx + leafW - 12 : lx + 8) : lx + leafW - 12;
+    h.fillRect(hx, glassTop + glassH * 0.72, 4, 22);
+  }
+
+  // ORM: explicit for frame, glass, lower panel and metal handle (no wall bleed).
+  o.fillStyle = orm(frameRough, frameMetal);
+  o.fillRect(x - 4, top - 4, w + 8, hgt + 6);
+  o.fillStyle = orm(glassRough, glassMetal);
+  for (let l = 0; l < leaves; l++) {
+    const lx = innerX + l * (leafW + gap);
+    o.fillRect(lx, glassTop, leafW, glassH);
+  }
+  o.fillStyle = orm(0.58, 0.06);
+  for (let l = 0; l < leaves; l++) {
+    const lx = innerX + l * (leafW + gap);
+    o.fillRect(lx, panelY, leafW, panelH);
+  }
+  o.fillStyle = orm(frameRough, frameMetal);
+  if (double) o.fillRect(innerX + leafW, top - 4, gap, hgt + 6);
+  o.fillStyle = orm(0.28, 0.88);
+  for (let l = 0; l < leaves; l++) {
+    const lx = innerX + l * (leafW + gap);
+    const hx = double ? (l === 0 ? lx + leafW - 12 : lx + 8) : lx + leafW - 12;
+    o.fillRect(hx, glassTop + glassH * 0.72, 4, 22);
+  }
+
+  // Emissive through door glass
+  if (e) {
+    for (let l = 0; l < leaves; l++) {
+      const lx = innerX + l * (leafW + gap);
+      e.fillStyle = warm ? 'rgba(255,208,140,0.52)' : 'rgba(150,176,196,0.18)';
+      e.fillRect(lx, glassTop, leafW, glassH);
+    }
+    e.fillStyle = 'rgba(16,14,12,0.8)';
+    e.fillRect(x - 4, top - 4, w + 8, 4);
+    e.fillRect(x - 4, top - 4, 4, hgt);
+    e.fillRect(x + w, top - 4, 4, hgt);
+    e.fillRect(x - 4, bottom - 4, w + 8, 4);
+    if (double) e.fillRect(innerX + leafW, top - 4, gap, hgt + 6);
+  }
+  void rng;
 }
 
+const STORE_STYLES = [
+  {
+    // Classic dark aluminium + blue glass, red/cream awning, warm snack-shop interior.
+    frame: '#2e3336', frameHi: '#5e676d', frameRough: 0.44, frameMetal: 0.4,
+    glass: ['#86a6c0', '#52718a', '#2e4356'],
+    doorGlass: ['#8aa8be', '#53718a', '#34495c'],
+    panel: '#4a5054', handle: '#c9b27a',
+    warmColors: ['rgba(248,218,160,0.8)', 'rgba(208,144,78,0.56)', 'rgba(82,52,30,0.6)'],
+    emissiveWarm: ['rgba(255,224,168,0.92)', 'rgba(230,160,88,0.55)', 'rgba(122,76,38,0.2)'],
+    shelfGap: 26, shelfPalette: ['rgba(232,196,142,0.75)', 'rgba(196,98,74,0.65)', 'rgba(238,232,218,0.65)', 'rgba(110,146,118,0.6)'],
+    lamps: true, double: false, transom: false,
+    warm: true,
+    awnings: [{ x: 8, y: 68, w: 154, h: 16, colors: ['#b6402f', '#efe4cf'] }],
+  },
+  {
+    // Dark green frame + green-tinted glass, brick plinth, warm bakery tones, no awning.
+    frame: '#33443c', frameHi: '#627a70', frameRough: 0.42, frameMetal: 0.3,
+    glass: ['#8fb2aa', '#587e78', '#324f4c'],
+    doorGlass: ['#8fb0a6', '#577d76', '#344f4a'],
+    panel: '#5a5f52', handle: '#b9bcc0',
+    warmColors: ['rgba(250,222,164,0.74)', 'rgba(214,158,92,0.5)', 'rgba(92,62,36,0.56)'],
+    emissiveWarm: ['rgba(255,226,172,0.9)', 'rgba(232,168,96,0.5)', 'rgba(128,82,42,0.2)'],
+    shelfGap: 22, shelfPalette: ['rgba(236,206,156,0.72)', 'rgba(176,112,72,0.62)', 'rgba(238,224,196,0.68)', 'rgba(210,150,120,0.58)'],
+    lamps: false, double: false, transom: false,
+    warm: true,
+    awnings: [],
+  },
+  {
+    // Brushed aluminium frame + cool glass, green/cream awning, bright 24h-store interior.
+    frame: '#7c8389', frameHi: '#ccd2d6', frameRough: 0.38, frameMetal: 0.55,
+    glass: ['#98b8cc', '#60849c', '#3c5568'],
+    doorGlass: ['#9abbd0', '#63869e', '#3e586c'],
+    panel: '#6b7276', handle: '#d8dce0',
+    warmColors: ['rgba(250,236,206,0.72)', 'rgba(220,180,124,0.46)', 'rgba(110,84,54,0.5)'],
+    emissiveWarm: ['rgba(255,238,198,0.88)', 'rgba(236,190,128,0.48)', 'rgba(140,100,56,0.18)'],
+    shelfGap: 30, shelfPalette: ['rgba(238,228,196,0.72)', 'rgba(214,84,74,0.6)', 'rgba(120,164,126,0.62)', 'rgba(240,206,96,0.66)'],
+    lamps: false, double: false, transom: true,
+    warm: true,
+    awnings: [{ x: 6, y: 68, w: 192, h: 15, colors: ['#2f6a4e', '#eee6d2'] }],
+  },
+  {
+    // Bronze wood-tone frame, double glass door, warm tinted glass, blue/cream awnings.
+    frame: '#5a4530', frameHi: '#947656', frameRough: 0.6, frameMetal: 0.1,
+    glass: ['#9ab2b2', '#5f7c7a', '#3b5354'],
+    doorGlass: ['#9db4b4', '#617e7c', '#3d5556'],
+    panel: '#6a5138', handle: '#d4b36a',
+    warmColors: ['rgba(248,212,154,0.76)', 'rgba(206,142,80,0.52)', 'rgba(84,54,32,0.58)'],
+    emissiveWarm: ['rgba(255,220,164,0.9)', 'rgba(228,158,90,0.52)', 'rgba(120,78,40,0.2)'],
+    shelfGap: 24, shelfPalette: ['rgba(230,192,140,0.72)', 'rgba(148,104,72,0.62)', 'rgba(236,226,206,0.66)', 'rgba(96,132,112,0.58)'],
+    lamps: true, double: true, transom: false,
+    warm: true,
+    awnings: [
+      { x: 8, y: 70, w: 90, h: 14, colors: ['#27486f', '#e9e2d2'] },
+      { x: 178, y: 72, w: 60, h: 14, colors: ['#27486f', '#e9e2d2'] },
+    ],
+  },
+];
+
 function createStorefront(variant) {
+  const style = STORE_STYLES[variant % STORE_STYLES.length];
   const rng = makeRng(700 + variant * 37);
   const A = makeCanvas(), H = makeCanvas(), O = makeCanvas(), E = makeCanvas();
   const a = A.getContext('2d'), h = H.getContext('2d'), o = O.getContext('2d'), e = E.getContext('2d');
@@ -1147,28 +1449,57 @@ function createStorefront(variant) {
   o.fillStyle = orm(0.9, 0);
   o.fillRect(0, 236, SIZE, 20);
 
-  // Side pilasters
+  // Side pilasters (explicit masonry ORM)
   a.fillStyle = '#d9d4ca';
   a.fillRect(0, 66, 12, 170);
   a.fillRect(SIZE - 12, 66, 12, 170);
+  a.fillStyle = 'rgba(255,255,255,0.14)';
+  a.fillRect(0, 66, 2, 170);
+  a.fillRect(SIZE - 12, 66, 2, 170);
   h.fillStyle = 'rgb(196,196,196)';
   h.fillRect(0, 66, 12, 170);
   h.fillRect(SIZE - 12, 66, 12, 170);
+  o.fillStyle = orm(0.82, 0.02);
+  o.fillRect(0, 66, 12, 170);
+  o.fillRect(SIZE - 12, 66, 12, 170);
+  o.fillStyle = orm(0.86, 0);
+  o.fillRect(12, 66, SIZE - 24, 170);
 
   const layouts = [
     { panes: [[16, 78, 140, 150]], door: [174, 84, 62] },
     { panes: [[14, 80, 110, 148], [196, 88, 44, 138]], door: [136, 86, 50] },
     { panes: [[12, 76, 182, 152]], door: [204, 80, 40] },
-    { panes: [[14, 82, 88, 146], [168, 84, 72, 146]], door: [112, 86, 44] },
+    { panes: [[14, 82, 80, 146], [180, 84, 56, 146]], door: [100, 86, 60] },
   ];
   const layout = layouts[variant % layouts.length];
   for (const [px, py, pw, ph] of layout.panes) {
     drawShopGlass(a, h, o, e, px, py, pw, ph, rng, {
-      warm: variant !== 1 || rng() > 0.3,
+      warm: style.warm && (variant !== 1 || rng() > 0.25),
       shelf: true,
+      frame: style.frame,
+      frameHi: style.frameHi,
+      frameRough: style.frameRough,
+      frameMetal: style.frameMetal,
+      glass: style.glass,
+      warmColors: style.warmColors,
+      emissiveWarm: style.emissiveWarm,
+      shelfGap: style.shelfGap,
+      shelfPalette: style.shelfPalette,
+      lamps: style.lamps,
+      transom: style.transom && pw > 100,
     });
   }
-  drawShopDoor(a, h, o, e, layout.door[0], layout.door[1], layout.door[2], rng);
+  drawShopDoor(a, h, o, e, layout.door[0], layout.door[1], layout.door[2], rng, {
+    frame: style.frame,
+    frameHi: style.frameHi,
+    frameRough: style.frameRough,
+    frameMetal: style.frameMetal,
+    glass: style.doorGlass,
+    panel: style.panel,
+    handle: style.handle,
+    double: style.double,
+    warm: style.warm,
+  });
 
   if (variant === 1) {
     // Brick plinth band under windows
@@ -1176,6 +1507,8 @@ function createStorefront(variant) {
     a.fillRect(12, 214, 116, 18);
     a.fillStyle = 'rgba(70,50,40,0.35)';
     for (let y = 214; y < 232; y += 6) a.fillRect(12, y, 116, 1.5);
+    o.fillStyle = orm(0.9, 0);
+    o.fillRect(12, 214, 116, 18);
   }
   if (variant === 2) {
     // Hanging small menu board inside big pane
@@ -1183,6 +1516,11 @@ function createStorefront(variant) {
     a.fillRect(36, 92, 36, 48);
     a.fillStyle = 'rgba(238,214,160,0.62)';
     for (let y = 100; y < 136; y += 10) a.fillRect(40, y, 28, 4);
+  }
+
+  // Fabric awnings drawn last so they sit in front of the glass and frames.
+  for (const aw of style.awnings) {
+    drawShopAwning(a, h, o, aw.x, aw.y, aw.w, aw.h, aw.colors, rng);
   }
 
   speckle(a, SIZE, SIZE, rng, 260, 0.045);
@@ -1193,23 +1531,75 @@ function createStorefront(variant) {
 // Korean signage atlases
 // ---------------------------------------------------------------------------
 
-const SIGN_WORDS = [
-  '카페', '커피', '치킨', '분식', '식당', '미용실', '약국', '편의점',
-  '부동산', '노래방', 'PC방', '안경', '휴대폰', '꽃집', '베이커리', '피자',
-  '고기', '국밥', '디저트', '세탁', '마트', '헤어샵', '네일', '사진관',
-  '문구', '서점', '떡볶이', '순대', '족발', '호프', '맥주', '삼겹살',
-  '와인', '스터디카페', '코인노래방', '건강원', '한의원', '치과', '의원', '학원',
-  '태권도', '철물', '수선', '당구장', '만화카페', '아이스크림', '과일', '정육',
+const SIGN_SPECS = [
+  // Horizontal 16 (indices 0-15)
+  { word: '카페', sub: 'CAFE' },
+  { word: '약국', sub: 'PHARMACY' },
+  { word: 'PC방', sub: 'PC' },
+  { word: '부동산', sub: 'REALTY' },
+  { word: '편의점', sub: '24H' },
+  { word: '치킨', sub: 'CHICKEN' },
+  { word: '미용실', sub: 'HAIR' },
+  { word: '노래방', sub: 'KARAOKE' },
+  { word: '휴대폰', sub: 'MOBILE' },
+  { word: '안경', sub: 'OPTICAL' },
+  { word: '꽃집', sub: 'FLOWER' },
+  { word: '베이커리', sub: 'BAKERY' },
+  { word: '피자', sub: 'PIZZA' },
+  { word: '고기', sub: 'BBQ' },
+  { word: '국밥', sub: 'SOUP' },
+  { word: '분식', sub: 'SNACK' },
+  // Vertical 16 (indices 16-31)
+  { word: '세탁', sub: 'LAUNDRY' },
+  { word: '마트', sub: 'MART' },
+  { word: '식당', sub: 'RESTAURANT' },
+  { word: '디저트', sub: 'DESSERT' },
+  { word: '서점', sub: 'BOOKS' },
+  { word: '커피', sub: 'COFFEE' },
+  { word: '헤어샵', sub: 'HAIR' },
+  { word: '네일', sub: 'NAIL' },
+  { word: '사진관', sub: 'STUDIO' },
+  { word: '문구', sub: 'STATIONERY' },
+  { word: '떡볶이', sub: 'TTEOKBOKKI' },
+  { word: '순대', sub: 'SUNDAE' },
+  { word: '족발', sub: 'PORK' },
+  { word: '호프', sub: 'PUB' },
+  { word: '맥주', sub: 'BEER' },
+  { word: '삼겹살', sub: 'BBQ' },
 ];
-const SIGN_SUBS = ['OPEN', '24H', 'SINCE 2014', 'COFFEE', 'FOOD', 'BEST', 'HONGDAE', 'SHOP', '카페', '영업중'];
-const SIGN_BGS = [
-  '#c9382c', '#1e4c93', '#e0a72b', '#1f7449', '#dd6526', '#23272c',
-  '#f1ede2', '#0f6772', '#bb3a6e', '#58398a', '#74472a', '#2a68ad',
-  '#b8432e', '#d8b437', '#2c7557', '#1d2126', '#8c2e2e', '#38507c',
-  '#efe8da', '#a83a45', '#e37b24', '#3b7d4f', '#2c4e8a', '#6b2d55',
+
+// Curated palettes: white-on-color, black-on-yellow, red, blue, green,
+// orange, pink, cream/dark, etc. Every theme carries a readable fg and a
+// secondary "side" tone for two-tone layouts.
+const SIGN_THEMES = [
+  { bg: '#c9382c', fg: '#fff7e8', accent: '#ffe14a', side: '#8f241d' }, // red / white
+  { bg: '#f2c522', fg: '#1a1a1a', accent: '#c9382c', side: '#d9ad12' }, // yellow / black
+  { bg: '#f4f0e6', fg: '#1e4c93', accent: '#c9382c', side: '#dcd5c4' }, // white / blue
+  { bg: '#1e4c93', fg: '#ffffff', accent: '#ffe14a', side: '#163a72' }, // blue / white
+  { bg: '#1f7449', fg: '#fff7e8', accent: '#ffd84a', side: '#155737' }, // green / white
+  { bg: '#dd6526', fg: '#ffffff', accent: '#1c222a', side: '#b54f1b' }, // orange / white
+  { bg: '#d94a7e', fg: '#ffffff', accent: '#ffe14a', side: '#ad3861' }, // pink / white
+  { bg: '#22262b', fg: '#ffe14a', accent: '#d94a4a', side: '#15181b' }, // charcoal / yellow
+  { bg: '#0f6772', fg: '#ffffff', accent: '#ffd84a', side: '#0b4f57' }, // teal / white
+  { bg: '#f1ede2', fg: '#2c2118', accent: '#1f7449', side: '#ded8c8' }, // cream / dark
+  { bg: '#1b2f5c', fg: '#ffe14a', accent: '#ffffff', side: '#142345' }, // navy / yellow
+  { bg: '#f2c522', fg: '#b3261e', accent: '#1c222a', side: '#d9ad12' }, // yellow / red
+  { bg: '#8e2d62', fg: '#fff7e8', accent: '#ffd84a', side: '#6f224c' }, // plum / cream
+  { bg: '#f4f0e6', fg: '#b3261e', accent: '#1e4c93', side: '#dcd5c4' }, // white / red
+  { bg: '#b3261e', fg: '#ffe14a', accent: '#ffffff', side: '#8a1c16' }, // red / yellow
+  { bg: '#4a392c', fg: '#fff4dc', accent: '#e0a72b', side: '#36291f' }, // brown / cream
+  { bg: '#2a68ad', fg: '#ffffff', accent: '#ffd84a', side: '#20528a' }, // blue / white
+  { bg: '#e37b24', fg: '#1c222a', accent: '#ffffff', side: '#bd6219' }, // orange / dark
+  { bg: '#f7f3ea', fg: '#1c222a', accent: '#dd6526', side: '#e3dccd' }, // cream / dark
+  { bg: '#2c7557', fg: '#ffe14a', accent: '#ffffff', side: '#205a42' }, // green / yellow
+  { bg: '#23272c', fg: '#ffffff', accent: '#e0a72b', side: '#171a1d' }, // charcoal / white
+  { bg: '#c9382c', fg: '#ffffff', accent: '#1e4c93', side: '#9c2a21' }, // red / white
+  { bg: '#f2c522', fg: '#1c222a', accent: '#1f7449', side: '#d9ad12' }, // yellow / dark
+  { bg: '#bb3a6e', fg: '#ffe14a', accent: '#ffffff', side: '#922c55' }, // magenta / yellow
 ];
 const SIGN_FG_LIGHT = ['#fff7e8', '#fff1c9', '#ffffff', '#ffe14a'];
 const SIGN_FG_DARK = ['#1c222a', '#2c2118'];
+const SERIF_FONT_STACK = "'Noto Serif KR','Nanum Myeongjo','Batang',serif";
 
 function hexLuminance(hex) {
   const v = hex.replace('#', '');
@@ -1219,24 +1609,63 @@ function hexLuminance(hex) {
   return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
 }
 
-function fitFontSize(ctx, text, maxWidth, base, min, weight = '900') {
+function fitFontSize(ctx, text, maxWidth, base, min, weight = '900', stack = KOREAN_FONT_STACK) {
   let size = base;
   while (size > min) {
-    ctx.font = `${weight} ${size}px ${KOREAN_FONT_STACK}`;
+    ctx.font = `${weight} ${size}px ${stack}`;
     if (ctx.measureText(text).width <= maxWidth) break;
     size -= 2;
   }
   return size;
 }
 
+function traceRoundRect(ctx, x, y, w, h, r) {
+  const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.lineTo(x + w - rr, y);
+  ctx.arcTo(x + w, y, x + w, y + rr, rr);
+  ctx.lineTo(x + w, y + h - rr);
+  ctx.arcTo(x + w, y + h, x + w - rr, y + h, rr);
+  ctx.lineTo(x + rr, y + h);
+  ctx.arcTo(x, y + h, x, y + h - rr, rr);
+  ctx.lineTo(x, y + rr);
+  ctx.arcTo(x, y, x + rr, y, rr);
+  ctx.closePath();
+}
+
+function drawCenteredText(ctx, text, cx, cy, maxW, base, min, weight, fg, stack, shadow = true) {
+  if (!text) return;
+  const fs = fitFontSize(ctx, text, maxW, base, min, weight, stack);
+  ctx.font = `${weight} ${fs}px ${stack}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  if (shadow) {
+    ctx.shadowColor = 'rgba(0,0,0,0.28)';
+    ctx.shadowBlur = 2;
+    ctx.shadowOffsetY = 2;
+  }
+  ctx.fillStyle = fg;
+  ctx.fillText(text, cx, cy);
+  ctx.shadowColor = 'transparent';
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+}
+
 function drawSignBoard(ctx, x, y, w, hgt, spec, vertical) {
   const bg = spec.bg;
   const darkBg = hexLuminance(bg) > 0.62;
   const fg = spec.fg || (darkBg ? SIGN_FG_DARK[0] : SIGN_FG_LIGHT[0]);
+  const accent = spec.accent || (darkBg ? '#3a2b20' : '#ffe14a');
+  const side = spec.side || bg;
+  const weight = spec.weight || '900';
+  const stack = spec.serif ? SERIF_FONT_STACK : KOREAN_FONT_STACK;
+  const shape = spec.shape || (vertical ? 'plain' : 'wide');
   ctx.save();
   ctx.beginPath();
   ctx.rect(x, y, w, hgt);
   ctx.clip();
+  // Base board + subtle vertical lighting gradient.
   ctx.fillStyle = bg;
   ctx.fillRect(x, y, w, hgt);
   const grad = ctx.createLinearGradient(0, y, 0, y + hgt);
@@ -1245,45 +1674,252 @@ function drawSignBoard(ctx, x, y, w, hgt, spec, vertical) {
   grad.addColorStop(1, 'rgba(0,0,0,0.22)');
   ctx.fillStyle = grad;
   ctx.fillRect(x, y, w, hgt);
-  // Border / frame
-  ctx.strokeStyle = spec.border || (darkBg ? 'rgba(30,30,30,0.55)' : 'rgba(255,250,240,0.72)');
-  ctx.lineWidth = Math.max(2, hgt * 0.03);
-  ctx.strokeRect(x + 4, y + 4, w - 8, hgt - 8);
-  if (spec.accent) {
-    ctx.fillStyle = spec.accent;
-    if (!vertical) ctx.fillRect(x + 8, y + hgt * 0.18, 8, hgt * 0.64);
-    else ctx.fillRect(x + 8, y + 8, w - 16, 6);
-  }
-  ctx.fillStyle = fg;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
+
   if (!vertical) {
     const word = spec.word;
-    const fs = fitFontSize(ctx, word, w * 0.78, hgt * 0.52, 20, '900');
-    ctx.font = `900 ${fs}px ${KOREAN_FONT_STACK}`;
+    const sub = spec.sub || '';
+    if (shape === 'square') {
+      // Wide fascia with a centered square sign panel.
+      ctx.fillStyle = side;
+      ctx.fillRect(x, y, w, hgt);
+      ctx.fillStyle = grad;
+      ctx.fillRect(x, y, w, hgt);
+      ctx.fillStyle = 'rgba(255,255,255,0.1)';
+      ctx.fillRect(x + w * 0.07, y + 10, 3, hgt - 20);
+      ctx.fillRect(x + w * 0.93 - 3, y + 10, 3, hgt - 20);
+      const s = hgt - 16;
+      const px = x + (w - s) / 2;
+      const py = y + 8;
+      ctx.fillStyle = bg;
+      traceRoundRect(ctx, px, py, s, s, 8);
+      ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 4;
+      traceRoundRect(ctx, px + 4, py + 4, s - 8, s - 8, 6);
+      ctx.stroke();
+      drawCenteredText(
+        ctx, word, px + s / 2, py + (sub ? s * 0.37 : s * 0.5),
+        s * 0.76, s * 0.4, 15, weight, fg, stack,
+      );
+      if (sub) {
+        ctx.globalAlpha = 0.9;
+        drawCenteredText(
+          ctx, sub, px + s / 2, py + s * 0.72,
+          s * 0.74, s * 0.16, 9, '800', fg, KOREAN_FONT_STACK, false,
+        );
+        ctx.globalAlpha = 1;
+      }
+    } else if (shape === 'split') {
+      // Two-tone split board: main word on the left, side panel on the right.
+      const splitX = x + w * 0.67;
+      ctx.fillStyle = side;
+      ctx.fillRect(splitX, y, w - (splitX - x), hgt);
+      ctx.fillStyle = grad;
+      ctx.fillRect(splitX, y, w - (splitX - x), hgt);
+      ctx.fillStyle = accent;
+      ctx.fillRect(splitX - 3, y, 6, hgt);
+      const lcx = x + w * 0.335;
+      drawCenteredText(
+        ctx, word, lcx, y + hgt * (sub ? 0.43 : 0.5),
+        w * 0.52, hgt * 0.48, 16, weight, fg, stack,
+      );
+      if (sub) {
+        ctx.globalAlpha = 0.9;
+        drawCenteredText(
+          ctx, sub, lcx, y + hgt * 0.76,
+          w * 0.56, hgt * 0.17, 10, '800', fg, KOREAN_FONT_STACK, false,
+        );
+        ctx.globalAlpha = 1;
+      }
+      // Right panel accent device (three bars).
+      ctx.fillStyle = fg;
+      const rcx = splitX + (x + w - splitX) / 2;
+      ctx.globalAlpha = 0.85;
+      ctx.fillRect(rcx - 18, y + hgt * 0.36, 36, 5);
+      ctx.fillStyle = accent;
+      ctx.fillRect(rcx - 26, y + hgt * 0.48, 52, 5);
+      ctx.fillStyle = fg;
+      ctx.fillRect(rcx - 12, y + hgt * 0.6, 24, 5);
+      ctx.globalAlpha = 1;
+    } else if (shape === 'banner') {
+      // Top/bottom accent bands framing the word.
+      ctx.fillStyle = accent;
+      ctx.fillRect(x, y, w, hgt * 0.13);
+      ctx.fillStyle = 'rgba(0,0,0,0.3)';
+      ctx.fillRect(x, y + hgt * 0.87, w, hgt * 0.13);
+      ctx.strokeStyle = 'rgba(255,250,240,0.35)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x + 4, y + 4, w - 8, hgt - 8);
+      drawCenteredText(
+        ctx, word, x + w / 2, y + hgt * (sub ? 0.45 : 0.52),
+        w * 0.78, hgt * 0.44, 16, weight, fg, stack,
+      );
+      if (sub) {
+        ctx.globalAlpha = 0.92;
+        drawCenteredText(
+          ctx, sub, x + w / 2, y + hgt * 0.74,
+          w * 0.74, hgt * 0.16, 9, '800', fg, KOREAN_FONT_STACK, false,
+        );
+        ctx.globalAlpha = 1;
+      }
+    } else if (shape === 'panel') {
+      // Inset framed panel with a corner accent block.
+      ctx.fillStyle = 'rgba(255,255,255,0.06)';
+      ctx.fillRect(x + 8, y + 8, w - 16, hgt - 16);
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = spec.borderDouble ? 5 : 3;
+      ctx.strokeRect(x + 8, y + 8, w - 16, hgt - 16);
+      if (spec.borderDouble) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(x + 14, y + 14, w - 28, hgt - 28);
+      }
+      ctx.fillStyle = accent;
+      ctx.fillRect(x + 14, y + 14, 10, 10);
+      ctx.fillRect(x + w - 24, y + hgt - 24, 10, 10);
+      drawCenteredText(
+        ctx, word, x + w / 2, y + hgt * (sub ? 0.43 : 0.5),
+        w * 0.72, hgt * 0.46, 16, weight, fg, stack,
+      );
+      if (sub) {
+        ctx.globalAlpha = 0.9;
+        drawCenteredText(
+          ctx, sub, x + w / 2, y + hgt * 0.76,
+          w * 0.7, hgt * 0.16, 9, '800', fg, KOREAN_FONT_STACK, false,
+        );
+        ctx.globalAlpha = 1;
+      }
+    } else if (shape === 'pill') {
+      // Rounded pill panel on a darker backing board.
+      ctx.fillStyle = side;
+      ctx.fillRect(x, y, w, hgt);
+      ctx.fillStyle = grad;
+      ctx.fillRect(x, y, w, hgt);
+      const py = y + 10;
+      const ph = hgt - 20;
+      ctx.fillStyle = bg;
+      traceRoundRect(ctx, x + 10, py, w - 20, ph, ph / 2);
+      ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 3;
+      traceRoundRect(ctx, x + 13, py + 3, w - 26, ph - 6, (ph - 6) / 2);
+      ctx.stroke();
+      drawCenteredText(
+        ctx, word, x + w / 2, y + hgt * (sub ? 0.43 : 0.51),
+        w * 0.68, hgt * 0.42, 15, weight, fg, stack,
+      );
+      if (sub) {
+        ctx.globalAlpha = 0.9;
+        drawCenteredText(
+          ctx, sub, x + w / 2, y + hgt * 0.72,
+          w * 0.62, hgt * 0.15, 9, '800', fg, KOREAN_FONT_STACK, false,
+        );
+        ctx.globalAlpha = 1;
+      }
+    } else {
+      // 'wide': classic full-width fascia board.
+      ctx.strokeStyle = darkBg ? 'rgba(30,30,30,0.55)' : 'rgba(255,250,240,0.72)';
+      ctx.lineWidth = Math.max(2, hgt * 0.03);
+      ctx.strokeRect(x + 4, y + 4, w - 8, hgt - 8);
+      const hasBar = spec.accentBar !== false;
+      if (hasBar) {
+        ctx.fillStyle = accent;
+        ctx.fillRect(x + 8, y + hgt * 0.18, 8, hgt * 0.64);
+      }
+      drawCenteredText(
+        ctx, word, x + w * (hasBar ? 0.54 : 0.5), y + hgt * (sub ? 0.44 : 0.5),
+        w * 0.76, hgt * 0.52, 18, weight, fg, stack,
+      );
+      if (sub) {
+        ctx.globalAlpha = 0.9;
+        drawCenteredText(
+          ctx, sub, x + w * (hasBar ? 0.54 : 0.5), y + hgt * 0.83,
+          w * 0.76, hgt * 0.17, 10, '800', fg, KOREAN_FONT_STACK, false,
+        );
+        ctx.globalAlpha = 1;
+      }
+    }
+  } else {
+    // Vertical blade sign: stacked Korean characters, optional small subtitle.
+    const word = spec.word;
+    const sub = spec.sub || '';
+    if (shape === 'frame') {
+      ctx.fillStyle = side;
+      ctx.fillRect(x, y, w, hgt);
+      ctx.fillStyle = grad;
+      ctx.fillRect(x, y, w, hgt);
+      ctx.fillStyle = bg;
+      traceRoundRect(ctx, x + 8, y + 8, w - 16, hgt - 16, 7);
+      ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 3;
+      traceRoundRect(ctx, x + 8, y + 8, w - 16, hgt - 16, 7);
+      ctx.stroke();
+    } else if (shape === 'stripe') {
+      ctx.fillStyle = accent;
+      ctx.fillRect(x, y, w, 18);
+      ctx.fillRect(x, y + hgt - 18, w, 18);
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      ctx.fillRect(x, y + hgt - 24, w, 6);
+      ctx.strokeStyle = darkBg ? 'rgba(30,30,30,0.5)' : 'rgba(255,250,240,0.65)';
+      ctx.lineWidth = Math.max(2, w * 0.025);
+      ctx.strokeRect(x + 4, y + 4, w - 8, hgt - 8);
+    } else if (shape === 'pill') {
+      ctx.fillStyle = side;
+      ctx.fillRect(x, y, w, hgt);
+      ctx.fillStyle = grad;
+      ctx.fillRect(x, y, w, hgt);
+      ctx.fillStyle = bg;
+      traceRoundRect(ctx, x + 8, y + 12, w - 16, hgt - 24, 16);
+      ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 3;
+      traceRoundRect(ctx, x + 8, y + 12, w - 16, hgt - 24, 16);
+      ctx.stroke();
+    } else {
+      // 'plain'
+      ctx.strokeStyle = darkBg ? 'rgba(30,30,30,0.55)' : 'rgba(255,250,240,0.72)';
+      ctx.lineWidth = Math.max(2, w * 0.025);
+      ctx.strokeRect(x + 4, y + 4, w - 8, hgt - 8);
+      ctx.fillStyle = accent;
+      if (spec.accentBar !== false) ctx.fillRect(x + 8, y + 8, 8, hgt - 16);
+    }
+    const chars = [...String(word)].slice(0, 4);
+    const n = Math.max(chars.length, 1);
+    const inset = shape === 'frame' || shape === 'pill' ? 16 : 10;
+    const subSpace = sub ? 24 : 0;
+    const stripeSpace = shape === 'stripe' ? 22 : 0;
+    const avail = hgt - inset * 2 - subSpace - stripeSpace;
+    const fs = Math.min((w - inset * 2) * 0.82, (avail / n) * 0.86);
+    ctx.font = `${weight} ${fs}px ${stack}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = fg;
     ctx.shadowColor = 'rgba(0,0,0,0.28)';
     ctx.shadowBlur = 2;
     ctx.shadowOffsetY = 2;
-    ctx.fillText(word, x + w * (spec.accent ? 0.54 : 0.5), y + hgt * (spec.sub ? 0.44 : 0.5));
-    ctx.shadowColor = 'transparent';
-    if (spec.sub) {
-      ctx.globalAlpha = 0.88;
-      ctx.font = `700 ${Math.max(12, hgt * 0.16)}px ${KOREAN_FONT_STACK}`;
-      ctx.fillText(spec.sub, x + w * 0.54, y + hgt * 0.83);
-      ctx.globalAlpha = 1;
-    }
-  } else {
-    const chars = [...String(spec.word)].slice(0, 4);
-    const n = Math.max(chars.length, 1);
-    const avail = hgt - 26;
-    const fs = Math.min(w * 0.7, avail / n * 0.86);
-    ctx.font = `900 ${fs}px ${KOREAN_FONT_STACK}`;
-    const startY = y + hgt / 2 - ((n - 1) * fs * 1.03) / 2;
+    const blockCenter = y + stripeSpace + (hgt - stripeSpace * 2 - subSpace) / 2;
+    const startY = blockCenter - ((n - 1) * fs * 1.03) / 2;
     for (let i = 0; i < n; i++) {
       ctx.fillText(chars[i], x + w / 2, startY + i * fs * 1.03);
     }
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    if (sub) {
+      ctx.globalAlpha = 0.9;
+      const subY = shape === 'frame' || shape === 'pill'
+        ? y + hgt - 25
+        : y + hgt - stripeSpace - 13;
+      drawCenteredText(
+        ctx, sub, x + w / 2, subY,
+        w - inset * 2, 13, 8, '800', fg, KOREAN_FONT_STACK, false,
+      );
+      ctx.globalAlpha = 1;
+    }
   }
-  // Subtle weathering
+
+  // Subtle weathering streaks.
   ctx.globalAlpha = 0.12;
   ctx.fillStyle = '#1a1510';
   for (let i = 0; i < 5; i++) {
@@ -1295,16 +1931,38 @@ function drawSignBoard(ctx, x, y, w, hgt, spec, vertical) {
 }
 
 function signSpecForIndex(i, vertical, overrideWord = null) {
-  const word = overrideWord ?? SIGN_WORDS[i % SIGN_WORDS.length];
-  const bg = SIGN_BGS[(i * 7 + (vertical ? 5 : 0)) % SIGN_BGS.length];
-  const darkBg = hexLuminance(bg) > 0.62;
+  const theme = SIGN_THEMES[(i * 5 + (vertical ? 11 : 0)) % SIGN_THEMES.length];
+  if (overrideWord !== null) {
+    // Real OSM POI names: neutral subtitle, no invented brand/year claims.
+    return {
+      word: overrideWord,
+      bg: theme.bg,
+      fg: theme.fg,
+      accent: theme.accent,
+      side: theme.side,
+      sub: '',
+      shape: ['wide', 'panel', 'banner'][i % 3],
+      weight: ['900', '800', '700'][i % 3],
+      serif: i % 5 === 3,
+      borderDouble: i % 4 === 3,
+      accentBar: i % 2 === 0,
+    };
+  }
+  const spec = SIGN_SPECS[(i + (vertical ? 16 : 0)) % SIGN_SPECS.length];
   return {
-    word,
-    bg,
-    fg: darkBg ? SIGN_FG_DARK[i % SIGN_FG_DARK.length] : SIGN_FG_LIGHT[i % SIGN_FG_LIGHT.length],
-    sub: vertical ? '' : SIGN_SUBS[(i * 3) % SIGN_SUBS.length],
-    accent: i % 4 === 0 ? (darkBg ? '#3a2b20' : '#ffe14a') : null,
-    style: i % 3,
+    word: spec.word,
+    sub: spec.sub || '',
+    bg: theme.bg,
+    fg: theme.fg,
+    accent: theme.accent,
+    side: theme.side,
+    shape: vertical
+      ? ['plain', 'frame', 'stripe', 'pill'][(i + 1) % 4]
+      : ['wide', 'split', 'square', 'banner', 'panel', 'pill'][(i + 2) % 6],
+    weight: ['900', '800', '700'][i % 3],
+    serif: i % 5 === 2,
+    borderDouble: i % 4 === 3,
+    accentBar: i % 3 !== 0,
   };
 }
 
@@ -1317,7 +1975,7 @@ function createGenericSignAtlas(vertical, cols, rows) {
   for (let i = 0; i < count; i++) {
     const col = i % cols;
     const row = Math.floor(i / cols);
-    const spec = signSpecForIndex(i + (vertical ? 3 : 0), vertical);
+    const spec = signSpecForIndex(i, vertical);
     drawSignBoard(ctx, col * cw, row * ch, cw, ch, spec, vertical);
   }
   return canvas;
@@ -1336,8 +1994,8 @@ export function createLabelSignAtlas(renderer, texts) {
     const col = i % LABEL_COLS;
     const row = Math.floor(i / LABEL_COLS);
     const spec = signSpecForIndex(i + 11, false, list[i]);
-    // Keep secondary subline short and neutral for real POI names.
-    spec.sub = i % 3 === 0 ? 'OPEN' : i % 3 === 1 ? '' : 'SINCE';
+    // Keep secondary subline neutral for real POI names: "OPEN" or none.
+    spec.sub = i % 5 === 0 ? 'OPEN' : '';
     drawSignBoard(ctx, col * cw, row * ch, cw, ch, spec, false);
   }
   const texture = makeTexture(canvas, renderer, { srgb: true, repeat: false });
