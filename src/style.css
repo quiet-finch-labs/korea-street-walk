@@ -1587,6 +1587,7 @@ button {
 @media (max-width: 720px) {
   :root {
     --panel-gap: 12px;
+    --muted-2: #6f6b60;
   }
 
   #ui {
@@ -1604,10 +1605,16 @@ button {
     flex: none;
   }
 
+  .sheet-toggle {
+    min-height: 40px;
+    padding: 8px 14px;
+    font-size: 12px;
+  }
+
   .panel {
     top: auto;
     right: 10px;
-    bottom: 10px;
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
     left: 10px;
     width: auto;
     max-width: none;
@@ -1661,8 +1668,8 @@ button {
   }
 
   .brand-help {
-    width: 30px;
-    height: 30px;
+    width: 40px;
+    height: 40px;
   }
 
   .search {
@@ -1676,8 +1683,8 @@ button {
   }
 
   .search-submit {
-    height: 36px;
-    margin: 3px;
+    height: 40px;
+    margin: 2px;
   }
 
   .status-line {
@@ -1698,11 +1705,20 @@ button {
   }
 
   .loc-btn {
-    height: 38px;
+    height: 44px;
+  }
+
+  .mode-toggle {
+    padding: 2px;
   }
 
   .mode-btn {
-    height: 32px;
+    height: 40px;
+  }
+
+  .error-retry {
+    height: 40px;
+    padding: 0 16px;
   }
 
   .quick {
@@ -1724,7 +1740,7 @@ button {
   }
 
   .place-chip {
-    top: 12px;
+    top: calc(12px + env(safe-area-inset-top, 0px));
     right: 12px;
     gap: 7px;
     padding: 6px 11px 6px 8px;
@@ -1743,7 +1759,7 @@ button {
   }
 
   .place-chip-label {
-    font-size: 8px;
+    font-size: 11px;
   }
 
   .hint-bar {
@@ -1752,7 +1768,7 @@ button {
     transform: translateX(-50%);
     gap: 7px;
     padding: 6px 10px;
-    font-size: 10.5px;
+    font-size: 11px;
     max-width: calc(100vw - 24px);
   }
 
@@ -1770,7 +1786,7 @@ button {
 
   .hint-item kbd {
     padding: 2px 4px;
-    font-size: 9.5px;
+    font-size: 11px;
   }
 
   .toast {
@@ -1809,8 +1825,10 @@ button {
   }
 
   .welcome-close {
-    top: 12px;
-    right: 12px;
+    top: 10px;
+    right: 10px;
+    width: 40px;
+    height: 40px;
   }
 
   .welcome-lead {
@@ -1837,6 +1855,40 @@ button {
 
   .loading-title {
     font-size: 21px;
+  }
+
+  .eyebrow,
+  .info-eyebrow,
+  .loading-eyebrow,
+  .section-count,
+  .landmark-index,
+  .landmark-region,
+  .stat-label,
+  .info-source,
+  .panel-foot,
+  .welcome-step-num {
+    font-size: 11px;
+  }
+
+  .walk-joystick {
+    left: 16px !important;
+    bottom: calc(86px + env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  /* Touch devices: keep only the drag hint so the bar stays clear of the joystick. */
+  #ui[data-touch="true"] .hint-item[data-hint="walk"],
+  #ui[data-touch="true"] .hint-item[data-hint="run"],
+  #ui[data-touch="true"] .hint-item[data-hint="zoom"] {
+    display: none;
+  }
+
+  #ui[data-touch="true"] .hint-bar {
+    left: calc(50% + 68px);
+    max-width: calc(100vw - 164px);
+  }
+
+  #ui[data-touch="true"].is-sheet-collapsed .hint-bar {
+    bottom: calc(86px + env(safe-area-inset-bottom, 0px));
   }
 }
 

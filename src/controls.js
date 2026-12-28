@@ -541,6 +541,7 @@ export function createControls({ camera, domElement }) {
   function ensureJoystick() {
     if (joystick.base || disposed || typeof document === 'undefined' || !document.body) return;
     const base = document.createElement('div');
+    base.className = 'walk-joystick';
     base.setAttribute('aria-hidden', 'true');
     base.style.cssText = [
       'position:fixed',
@@ -555,7 +556,7 @@ export function createControls({ camera, domElement }) {
       'touch-action:none',
       'user-select:none',
       '-webkit-user-select:none',
-      'z-index:40',
+      'z-index:5',
       'display:none',
       'pointer-events:auto',
     ].join(';');
@@ -575,7 +576,8 @@ export function createControls({ camera, domElement }) {
     ].join(';');
 
     base.appendChild(knob);
-    document.body.appendChild(base);
+    const host = document.getElementById('app') || document.body;
+    host.appendChild(base);
     joystick.base = base;
     joystick.knob = knob;
 

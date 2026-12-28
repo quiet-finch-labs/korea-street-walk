@@ -17,6 +17,8 @@ let searchAbort = null;
 let searchToken = 0;
 let alive = true;
 let rafId = 0;
+let resizeTimer = 0;
+let cleaned = false;
 
 function cancelSearch() {
   searchToken += 1;
@@ -96,6 +98,7 @@ async function loadPlace(req, { fromRetry = false } = {}) {
     controls.setMode('walk');
     const spawn = findSpawn(world);
     controls.resetPose(spawn);
+    sceneApi.resetTemporal?.();
     ui.setMode('walk');
 
     ui.setReady({
@@ -122,15 +125,25 @@ async function loadPlace(req, { fromRetry = false } = {}) {
   }
 }
 
-function boot() {
+async function boot() {
   sceneApi = createStreetScene({ canvas });
   controls = createControls({ camera: sceneApi.camera, domElement: canvas });
   controls.setMode('walk');
   controls.resetPose({ x: 0, z: 0, yaw: 0 });
 
-  const resize = () => sceneApi.resize(window.innerWidth, window.innerHeight);
-  resize();
-  window.addEventListener('resize', resize);
+  const applyResize = () => {
+    if (!alive) return;
+    sceneApi.resize(window.innerWidth, window.innerHeight);
+  };
+  const scheduleResize = () => {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      resizeTimer = 0;
+      applyResize();
+    }, 120);
+  };
+  applyResize();
+  window.addEventListener('resize', scheduleResize);
 
   ui = initUI({
     landmarks: LANDMARKS,
@@ -184,6 +197,7 @@ function boot() {
     },
     onModeChange: (mode) => {
       controls.setMode(mode);
+      sceneApi.resetTemporal?.();
       ui.setMode(mode);
     },
     onRetry: () => {
@@ -195,6 +209,13 @@ function boot() {
 
   // Kick off with the bundled Myeongdong dataset so the first view is instant and lively.
   const first = LANDMARKS.find((x) => x.id === 'myeongdong') || LANDMARKS[0];
+  try {
+    await Promise.race([
+      sceneApi.ready.catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  } catch { /* HDRI fallback already applied */ }
+  if (!alive) return;
   loadPlace({
     kind: 'landmark',
     id: first.id,
@@ -211,19 +232,29 @@ function boot() {
     last = now;
     controls.update(dt);
     sceneApi.update?.(dt, now);
-    sceneApi.renderer.render(sceneApi.scene, sceneApi.camera);
+    if (typeof sceneApi.render === 'function') sceneApi.render(dt, now);
+    else sceneApi.renderer.render(sceneApi.scene, sceneApi.camera);
     rafId = requestAnimationFrame(frame);
   }
   rafId = requestAnimationFrame(frame);
 
-  window.addEventListener('beforeunload', () => {
+  const teardown = () => {
+    if (cleaned) return;
+    cleaned = true;
     alive = false;
+    if (resizeTimer) {
+      clearTimeout(resizeTimer);
+      resizeTimer = 0;
+    }
     cancelAnimationFrame(rafId);
     cancelSearch();
     currentAbort?.abort();
+    window.removeEventListener('resize', scheduleResize);
     controls?.dispose?.();
     sceneApi?.dispose?.();
-  });
+  };
+  window.addEventListener('beforeunload', teardown);
+  window.addEventListener('pagehide', teardown);
 }
 
 boot();
