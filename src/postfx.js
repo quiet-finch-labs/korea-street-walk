@@ -83,7 +83,7 @@ const AO_FRAG = /* glsl */ `
       return;
     }
     float projScale = uProj[1][1] * uFullRes.y * 0.5;
-    float radiusPx = clamp(projScale * 1.5 / max(-pos.z, 1.0), 2.0, 30.0);
+    float radiusPx = clamp(projScale * 1.9 / max(-pos.z, 1.0), 2.0, 34.0);
     float ang = hash12(gl_FragCoord.xy) * 6.2831853;
     float occ = 0.0;
     const int N = 12;
@@ -105,7 +105,7 @@ const AO_FRAG = /* glsl */ `
       float fall = 1.0 - smoothstep(0.8, 2.0, dist);
       occ += nd * fall;
     }
-    float ao = 1.0 - clamp((occ / float(N)) * 2.4, 0.0, 0.92);
+    float ao = 1.0 - clamp((occ / float(N)) * 2.95, 0.0, 0.95);
     gl_FragColor = vec4(vec3(ao), 1.0);
   }
 `;
@@ -195,11 +195,16 @@ const TAA_FRAG = /* glsl */ `
   uniform float uSkipHistory;
   uniform float uBaseWeight;
 
+  // Single HDR bound for current color, neighborhood samples, history and
+  // output, keeping temporal accumulation consistent without relying on
+  // device-specific float range.
+  const float TAA_MAX_HDR = 64.0;
+
   vec3 sanitizeColor(vec3 c) {
     c.r = (isnan(c.r) || isinf(c.r)) ? 0.0 : c.r;
     c.g = (isnan(c.g) || isinf(c.g)) ? 0.0 : c.g;
     c.b = (isnan(c.b) || isinf(c.b)) ? 0.0 : c.b;
-    return clamp(c, vec3(0.0), vec3(64.0));
+    return clamp(c, vec3(0.0), vec3(TAA_MAX_HDR));
   }
   vec3 worldFromDepth(vec2 uv, float d) {
     vec4 w = uCurrInvViewProj * vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
@@ -212,37 +217,48 @@ const TAA_FRAG = /* glsl */ `
       return;
     }
     float d = texture2D(tDepth, vUv).x;
-    if (d >= 0.9999) {
-      gl_FragColor = vec4(cur, 1.0);
-      return;
-    }
+    bool farPixel = d >= 0.9999;
+    // Far/sky pixels still blend history so jitter accumulates and sky dome/
+    // edges do not shimmer. Their depth maps to the far plane, so unprojecting
+    // it gives a distant world point whose reprojection follows camera
+    // rotation (and negligible translation parallax at the far plane).
     // Depth was rasterized with this frame's jittered projection, so reconstruct
     // the world position through the jittered inverse current VP.
     vec3 world = worldFromDepth(vUv, d);
     // History was rasterized with the previous frame's jittered projection, so
     // project with the previous frame's jittered VP to match its texel grid.
     vec4 prevHistClip = uPrevViewProj * vec4(world, 1.0);
-    if (!(prevHistClip.w > 0.0)) {
-      gl_FragColor = vec4(cur, 1.0);
-      return;
-    }
-    vec2 prevUv = prevHistClip.xy / prevHistClip.w * 0.5 + 0.5;
-    if (!(prevUv.x >= 0.001 && prevUv.x <= 0.999 && prevUv.y >= 0.001 && prevUv.y <= 0.999)) {
-      gl_FragColor = vec4(cur, 1.0);
-      return;
+    vec2 prevUv = vUv;
+    bool histValid = false;
+    if (prevHistClip.w > 0.0) {
+      vec2 uv = prevHistClip.xy / prevHistClip.w * 0.5 + 0.5;
+      if (uv.x >= 0.001 && uv.x <= 0.999 && uv.y >= 0.001 && uv.y <= 0.999) {
+        prevUv = uv;
+        histValid = true;
+      }
     }
     // Motion vectors use unjittered matrices on both frames so sub-pixel jitter
     // is not mistaken for camera motion.
     vec4 currMotionClip = uCurrViewProjUnjittered * vec4(world, 1.0);
     vec4 prevMotionClip = uPrevViewProjUnjittered * vec4(world, 1.0);
-    if (!(currMotionClip.w > 0.0) || !(prevMotionClip.w > 0.0)) {
+    bool motionValid = currMotionClip.w > 0.0 && prevMotionClip.w > 0.0;
+    float motionPx = 0.0;
+    if (motionValid) {
+      vec2 currUv = currMotionClip.xy / currMotionClip.w * 0.5 + 0.5;
+      vec2 prevMotionUv = prevMotionClip.xy / prevMotionClip.w * 0.5 + 0.5;
+      motionPx = length((currUv - prevMotionUv) * uResolution);
+    }
+    if (!farPixel && (!histValid || !motionValid)) {
       gl_FragColor = vec4(cur, 1.0);
       return;
     }
-    vec2 currUv = currMotionClip.xy / currMotionClip.w * 0.5 + 0.5;
-    vec2 prevMotionUv = prevMotionClip.xy / prevMotionClip.w * 0.5 + 0.5;
+    if (!histValid) {
+      // Degenerate sky reprojection: fall back to same-pixel history, still
+      // clamped against the neighborhood below.
+      prevUv = clamp(vUv, vec2(0.001), vec2(0.999));
+      motionPx = 0.0;
+    }
     vec3 hist = sanitizeColor(texture2D(tPrev, prevUv).rgb);
-    hist = clamp(hist, vec3(0.0), vec3(16.0));
 
     // Variance clip against the current 3x3 neighborhood prevents ghosting.
     vec2 texel = 1.0 / uResolution;
@@ -257,8 +273,10 @@ const TAA_FRAG = /* glsl */ `
       }
     }
     hist = clamp(hist, mn, mx);
-    float motionPx = length((currUv - prevMotionUv) * uResolution);
-    float currentWeight = mix(uBaseWeight, 0.9, smoothstep(1.0, 22.0, motionPx));
+    // Far pixels use a slightly larger minimum current weight so silhouette
+    // disocclusions against the sky recover quickly instead of ghosting.
+    float baseWeight = farPixel ? max(uBaseWeight, 0.16) : uBaseWeight;
+    float currentWeight = mix(baseWeight, 0.9, smoothstep(1.0, 22.0, motionPx));
     vec3 col = sanitizeColor(mix(hist, cur, currentWeight));
     gl_FragColor = vec4(col, 1.0);
   }
@@ -269,7 +287,11 @@ class TaaPass extends Pass {
     super();
     this.needsSwap = true;
     this.historyValid = false;
-    this.rtHistory = new THREE.WebGLRenderTarget(width, height, { type: targetType });
+    this.rtHistory = new THREE.WebGLRenderTarget(width, height, {
+      type: targetType,
+      depthBuffer: false,
+      stencilBuffer: false,
+    });
     this.material = passMaterial(TAA_FRAG, {
       tDiffuse: { value: null },
       tDepth: { value: null },
@@ -309,13 +331,20 @@ class TaaPass extends Pass {
     u.tDiffuse.value = readBuffer.texture;
     u.tPrev.value = this.rtHistory.texture;
     u.uSkipHistory.value = this.historyValid ? 0 : 1;
-    const target = this.renderToScreen ? null : writeBuffer;
-    renderQuad(renderer, this.quad, target);
-    if (!this.renderToScreen) {
+    if (this.renderToScreen) {
+      // Render into writeBuffer first so history can be updated even when the
+      // pass is the final screen output (the history buffer is never the screen).
+      renderQuad(renderer, this.quad, writeBuffer);
       this.copyMaterial.uniforms.tDiffuse.value = writeBuffer.texture;
       renderQuad(renderer, this.copyQuad, this.rtHistory);
       this.historyValid = true;
+      renderQuad(renderer, this.copyQuad, null);
+      return;
     }
+    renderQuad(renderer, this.quad, writeBuffer);
+    this.copyMaterial.uniforms.tDiffuse.value = writeBuffer.texture;
+    renderQuad(renderer, this.copyQuad, this.rtHistory);
+    this.historyValid = true;
   }
   dispose() {
     this.rtHistory.dispose();
@@ -486,7 +515,7 @@ const GRADE_FRAG = /* glsl */ `
     if (d < 0.9999) {
       float dist = max(-viewPos(vUv, d).z, 0.0);
       float haze = 1.0 - exp(-uAerialDensity * max(dist - 35.0, 0.0));
-      haze = clamp(haze, 0.0, 0.58);
+      haze = clamp(haze, 0.0, 0.48);
       float horizon = clamp(1.0 - vUv.y * 1.25, 0.0, 1.0);
       vec3 hazeColor = mix(uHazeColor, uHazeWarm, horizon * 0.55);
       // Light scattering lifts shadows toward the horizon colour.
@@ -496,10 +525,10 @@ const GRADE_FRAG = /* glsl */ `
     // Gentle linear-space cinematic grade: cool lifted shadows, warm highlights.
     color = max(color, vec3(0.0));
     float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
-    color = mix(vec3(luma), color, 1.08);
-    color = color * vec3(1.035, 1.015, 0.985);
+    color = mix(vec3(luma), color, 1.11);
+    color = color * vec3(1.045, 1.02, 0.975);
     color += vec3(0.004, 0.006, 0.011) * (1.0 - clamp(luma, 0.0, 1.0));
-    color = max(color * 1.02 - 0.004, vec3(0.0));
+    color = max(color * 1.03 - 0.006, vec3(0.0));
 
     // Subtle vignette and fine film grain.
     vec2 p = (vUv - 0.5) * vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
@@ -525,10 +554,10 @@ class GradePass extends Pass {
       uTime: { value: 0 },
       uNear: { value: 0.3 },
       uFar: { value: 2000 },
-      uAerialDensity: { value: 0.00034 },
-      uAOStrength: { value: 0.9 },
-      uHazeColor: { value: new THREE.Color(0.36, 0.47, 0.6) },
-      uHazeWarm: { value: new THREE.Color(0.74, 0.66, 0.55) },
+      uAerialDensity: { value: 0.00027 },
+      uAOStrength: { value: 1.0 },
+      uHazeColor: { value: new THREE.Color(0.33, 0.46, 0.63) },
+      uHazeWarm: { value: new THREE.Color(0.78, 0.71, 0.60) },
     });
     this.quad = makeQuad(this.material);
   }
@@ -546,18 +575,39 @@ class GradePass extends Pass {
   }
 }
 
+function supportsHdrRenderTargets(renderer) {
+  try {
+    const extensions = renderer.extensions;
+    if (extensions && typeof extensions.has === 'function') {
+      return (
+        extensions.has('EXT_color_buffer_float') ||
+        extensions.has('EXT_color_buffer_half_float')
+      );
+    }
+  } catch {
+    // Detection failures should degrade to LDR targets rather than throw.
+  }
+  return false;
+}
+
 export function createPostPipeline({ renderer, scene, camera, width, height, mobile = false }) {
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 0.96;
+  renderer.toneMappingExposure = 1.0;
 
-  const floatTargetsSupported =
-    renderer.extensions?.has?.('EXT_color_buffer_float') ||
-    renderer.extensions?.has?.('EXT_color_buffer_half_float');
+  const floatTargetsSupported = supportsHdrRenderTargets(renderer);
   const hdrTargetType = floatTargetsSupported ? THREE.HalfFloatType : THREE.UnsignedByteType;
 
-  const composerTarget = new THREE.WebGLRenderTarget(width, height, { type: hdrTargetType });
+  // Post-processing targets only receive full-screen quads, so they never need
+  // depth or stencil attachments.
+  const composerTarget = new THREE.WebGLRenderTarget(width, height, {
+    type: hdrTargetType,
+    depthBuffer: false,
+    stencilBuffer: false,
+  });
   composerTarget.texture.name = 'EffectComposer.rt1';
   const composer = new EffectComposer(renderer, composerTarget);
+  composer.renderTarget2.depthBuffer = false;
+  composer.renderTarget2.stencilBuffer = false;
   composer.setPixelRatio(1);
 
   const ssrOptions = {
@@ -570,33 +620,101 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
   };
   const ssrPass = new SSRPass(ssrOptions);
   ssrPass.output = SSRPass.OUTPUT.Default;
-  ssrPass.opacity = 0.42;
-  ssrPass.maxDistance = 110;
-  ssrPass.thickness = 0.018;
+  ssrPass.opacity = 0.48;
+  ssrPass.maxDistance = 130;
+  ssrPass.thickness = 0.022;
   ssrPass.blur = true;
   ssrPass.resolutionScale = mobile ? 0.5 : 0.75;
   ssrPass.needsSwap = true;
+
+  // SSR's quad-only targets do not need depth/stencil. Keep the beauty target's
+  // depth buffer (AO/TAA/SSR all sample it) and the normal/metalness depth
+  // buffers (scene override renders rely on depth testing).
+  for (const rt of [
+    ssrPass.ssrRenderTarget,
+    ssrPass.blurRenderTarget,
+    ssrPass.blurRenderTarget2,
+    ssrPass.prevRenderTarget,
+  ]) {
+    if (!rt) continue;
+    rt.depthBuffer = false;
+    rt.stencilBuffer = false;
+  }
+
+  // Preserve HDR reflection color on SSR result/blur targets when renderable
+  // half-float color buffers are available. On the LDR fallback these stay
+  // UnsignedByteType: 8-bit intermediates necessarily clip linear HDR values,
+  // which is unavoidable without float render target support.
+  const ssrResultType = hdrTargetType === THREE.HalfFloatType ? THREE.HalfFloatType : THREE.UnsignedByteType;
+  const ssrResultTargets = [
+    ssrPass.ssrRenderTarget,
+    ssrPass.blurRenderTarget,
+    ssrPass.blurRenderTarget2,
+  ];
+  // prevRenderTarget is only written/read when bouncing is enabled.
+  if (ssrPass.bouncing && ssrPass.prevRenderTarget) {
+    ssrResultTargets.push(ssrPass.prevRenderTarget);
+  }
+  for (const rt of ssrResultTargets) {
+    if (rt?.texture) rt.texture.type = ssrResultType;
+  }
+
+  // SSR renders at a reduced resolution and its final composite samples these
+  // textures at full resolution. Nearest filtering there produces blocky
+  // upsampled reflections, so use linear filtering on the low-res SSR/blur
+  // targets (the full-res beauty/normal/metalness targets stay nearest so
+  // depth-correlated lookups remain exact).
+  for (const rt of ssrResultTargets) {
+    const tex = rt?.texture;
+    if (!tex) continue;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+  }
 
   if (hdrTargetType !== THREE.HalfFloatType) {
     ssrPass.beautyRenderTarget.texture.type = hdrTargetType;
     ssrPass.normalRenderTarget.texture.type = hdrTargetType;
     ssrPass.metalnessRenderTarget.texture.type = hdrTargetType;
+  } else if (mobile) {
+    // Normals are packed into [0,1] and metalness is a 0/1 mask, so 8-bit
+    // precision is sufficient on mobile and cuts target memory/bandwidth.
+    ssrPass.normalRenderTarget.texture.type = THREE.UnsignedByteType;
+    ssrPass.metalnessRenderTarget.texture.type = THREE.UnsignedByteType;
   }
 
   // Guard SSR blur against zero alpha and make the SSR shader write a defined
-  // value for non-hit pixels so stale clears cannot leak across frames.
+  // value for non-hit pixels so stale clears cannot leak across frames. If an
+  // upstream shader layout changes and a patch cannot be applied, fail safe
+  // instead of compiling/sampling a shader with undefined behavior.
+  let ssrBlurPatchOk = true;
   for (const mat of [ssrPass.blurMaterial, ssrPass.blurMaterial2]) {
-    if (mat && typeof mat.fragmentShader === 'string') {
-      mat.fragmentShader = mat.fragmentShader.replace(/\/\s*a\s*;/g, '/ max(a, 1e-4);');
+    if (!mat || typeof mat.fragmentShader !== 'string') continue;
+    const patched = mat.fragmentShader.replace(/\/\s*a\s*;/g, '/ max(a, 1e-4);');
+    if (patched === mat.fragmentShader) {
+      console.warn('postfx: SSR blur shader alpha guard pattern not found; disabling SSR blur');
+      ssrBlurPatchOk = false;
+    } else {
+      mat.fragmentShader = patched;
       mat.needsUpdate = true;
     }
   }
+  if (!ssrBlurPatchOk) ssrPass.blur = false;
+
   if (ssrPass.ssrMaterial && typeof ssrPass.ssrMaterial.fragmentShader === 'string') {
-    ssrPass.ssrMaterial.fragmentShader = ssrPass.ssrMaterial.fragmentShader.replace(
+    const patched = ssrPass.ssrMaterial.fragmentShader.replace(
       'void main(){',
       'void main(){ gl_FragColor = vec4(0.0);',
     );
-    ssrPass.ssrMaterial.needsUpdate = true;
+    if (patched === ssrPass.ssrMaterial.fragmentShader) {
+      // Keep the pass enabled (it renders the scene beauty target) but drop the
+      // reflection contribution so unguarded output cannot corrupt the frame.
+      console.warn('postfx: SSR shader main guard pattern not found; disabling SSR reflections');
+      ssrPass.opacity = 0;
+    } else {
+      ssrPass.ssrMaterial.fragmentShader = patched;
+      ssrPass.ssrMaterial.needsUpdate = true;
+    }
   }
 
   // Upgrade SSR's beauty depth from 16-bit to 24-bit so AO and reprojection stay stable.
@@ -624,17 +742,21 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
 
   const motionBlurPass = new MotionBlurPass(width, height);
   motionBlurPass.material.uniforms.tDepth.value = depthTexture;
+  // Motion blur costs a full-resolution directional blur plus depth taps; skip
+  // it on mobile while keeping the pass in the chain so ordering is unchanged.
+  motionBlurPass.enabled = !mobile;
   composer.addPass(motionBlurPass);
 
-  const bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), mobile ? 0.07 : 0.085, 0.5, 1.0);
-  if (hdrTargetType !== THREE.HalfFloatType) {
-    for (const rt of [
-      bloomPass.renderTargetBright,
-      ...bloomPass.renderTargetsHorizontal,
-      ...bloomPass.renderTargetsVertical,
-    ]) {
-      if (rt?.texture) rt.texture.type = hdrTargetType;
-    }
+  const bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), mobile ? 0.055 : 0.07, 0.46, 0.86);
+  for (const rt of [
+    bloomPass.renderTargetBright,
+    ...bloomPass.renderTargetsHorizontal,
+    ...bloomPass.renderTargetsVertical,
+  ]) {
+    if (!rt) continue;
+    rt.depthBuffer = false;
+    rt.stencilBuffer = false;
+    if (hdrTargetType !== THREE.HalfFloatType && rt.texture) rt.texture.type = hdrTargetType;
   }
   composer.addPass(bloomPass);
 
@@ -657,6 +779,20 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
   const invCurrVP = new THREE.Matrix4();
   const currUnjitteredVP = new THREE.Matrix4();
   const prevUnjitteredVP = new THREE.Matrix4();
+  const prevClearColor = new THREE.Color();
+  const MOBILE_SSR_NORMAL_SCALE = 0.5;
+
+  function applySSRMobileTargetScale(w, h) {
+    if (!mobile) return;
+    const nw = Math.max(2, Math.round(w * MOBILE_SSR_NORMAL_SCALE));
+    const nh = Math.max(2, Math.round(h * MOBILE_SSR_NORMAL_SCALE));
+    for (const rt of [ssrPass.normalRenderTarget, ssrPass.metalnessRenderTarget]) {
+      if (!rt) continue;
+      if (rt.width !== nw || rt.height !== nh) rt.setSize(nw, nh);
+    }
+  }
+
+  applySSRMobileTargetScale(width, height);
 
   function resize(w, h) {
     if (disposed) return;
@@ -668,6 +804,9 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
     renderHeight = nextH;
     // EffectComposer.setSize resizes every pass (including AO, TAA, SSR and blur).
     composer.setSize(renderWidth, renderHeight);
+    // SSRPass.setSize restores full-res normal/metalness targets; shrink them
+    // again on mobile where SSR itself already runs at reduced resolution.
+    applySSRMobileTargetScale(renderWidth, renderHeight);
     // Keep SSR projection in sync after resizing.
     ssrPass.ssrMaterial.uniforms.cameraProjectionMatrix.value.copy(camera.projectionMatrix);
     ssrPass.ssrMaterial.uniforms.cameraInverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
@@ -679,7 +818,15 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
   }
 
   function setSSRSelects(selects) {
-    ssrPass.selects = Array.isArray(selects) ? selects : [];
+    const next = Array.isArray(selects) ? selects : [];
+    // SSRPass's public setter always recompiles on assignment; only toggle the
+    // SELECTIVE define when the selective state actually changes and otherwise
+    // just swap the target list.
+    if (ssrPass.selective && Array.isArray(ssrPass._selects)) {
+      ssrPass._selects = next;
+    } else {
+      ssrPass.selects = next;
+    }
   }
 
   function reset() {
@@ -722,6 +869,12 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
 
     ssrPass.ssrMaterial.uniforms.cameraProjectionMatrix.value.copy(proj);
     ssrPass.ssrMaterial.uniforms.cameraInverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
+    ssrPass.ssrMaterial.uniforms.cameraNear.value = camera.near;
+    ssrPass.ssrMaterial.uniforms.cameraFar.value = camera.far;
+    if (ssrPass.depthRenderMaterial) {
+      ssrPass.depthRenderMaterial.uniforms.cameraNear.value = camera.near;
+      ssrPass.depthRenderMaterial.uniforms.cameraFar.value = camera.far;
+    }
 
     aoPass.material.uniforms.uInvProj.value.copy(camera.projectionMatrixInverse);
     aoPass.material.uniforms.uProj.value.copy(proj);
@@ -758,7 +911,6 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
 
     // SSR writes only hit/metalness pixels and never clears its own target;
     // clear it every frame so stale reflections cannot accumulate.
-    const prevClearColor = new THREE.Color();
     renderer.getClearColor(prevClearColor);
     const prevClearAlpha = renderer.getClearAlpha();
     const prevRenderTarget = renderer.getRenderTarget();

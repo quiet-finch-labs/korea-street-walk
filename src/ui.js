@@ -53,7 +53,7 @@ const TEMPLATE = `
             spellcheck="false"
             enterkeyhint="search"
           />
-          <button class="search-submit" id="search-submit" type="submit" aria-label="검색">
+          <button class="search-submit" id="search-submit" type="submit" aria-label="찾기">
             <span class="search-submit-label">찾기</span>
             <span class="btn-spinner" aria-hidden="true"></span>
           </button>
@@ -186,7 +186,7 @@ const TEMPLATE = `
     </section>
   </div>
 
-  <div class="loading-overlay" id="loading-overlay" role="status" aria-live="polite" aria-atomic="true" aria-hidden="false">
+  <div class="loading-overlay" id="loading-overlay" role="status" aria-live="polite" aria-atomic="true" aria-hidden="false" tabindex="-1">
     <div class="loading-card">
       <div class="loader" aria-hidden="true"></div>
       <p class="loading-eyebrow">Korea Street Walk</p>
@@ -205,6 +205,12 @@ const ARROW_ICON = `
 
 const STATUS_KINDS = new Set(['ok', 'warn', 'error']);
 const DEFAULT_SEARCH_ERROR = '검색에 실패했어요. 잠시 뒤 다시 시도해 주세요.';
+const DEFAULT_LOAD_ERROR = '지도 서버에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.';
+const DEFAULT_ERROR = '알 수 없는 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.';
+
+// Technical details (HTTP status, endpoint hosts, nested browser errors) belong
+// in the console only; the visible message must stay short and Korean.
+const TECHNICAL_MESSAGE_RE = /[(){}[\]]|https?:\/\/|\b(?:HTTP|Overpass|JSON|TypeError|NetworkError|AbortError|Failed to fetch|Load failed|timeout)\b/i;
 
 function makeSpan(className, text) {
   const el = document.createElement('span');
@@ -234,7 +240,31 @@ function parseFragment(markup) {
 
 function koreanMessage(err) {
   const message = err && typeof err.message === 'string' ? err.message.trim() : '';
-  return /[가-힣]/.test(message) ? message : '';
+  if (!/[가-힣]/.test(message)) return '';
+  if (TECHNICAL_MESSAGE_RE.test(message)) return '';
+  return message;
+}
+
+function sanitizeErrorMessage(message) {
+  const raw = message == null ? '' : String(message).trim();
+  if (!raw) return DEFAULT_ERROR;
+  if (!/[가-힣]/.test(raw)) return DEFAULT_LOAD_ERROR;
+  if (TECHNICAL_MESSAGE_RE.test(raw)) return DEFAULT_LOAD_ERROR;
+  return raw;
+}
+
+function focusElement(el) {
+  if (!el || typeof el.focus !== 'function') return false;
+  try {
+    el.focus({ preventScroll: true });
+  } catch {
+    try {
+      el.focus();
+    } catch {
+      return false;
+    }
+  }
+  return document.activeElement === el;
 }
 
 function geoErrorMessage(err) {
@@ -323,10 +353,74 @@ export function initUI(options = {}) {
   const cardById = new Map();
   let mode = 'walk';
   let searchSeq = 0;
+  let searchBusy = false;
   let locating = false;
   let sheetCollapsed = false;
   let lastFocus = null;
+  let pendingFocus = null;
   let toastTimer = 0;
+
+  /* ------------------------------ focus -------------------------------- */
+
+  function describeActiveElement() {
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) return null;
+    if (active.classList && active.classList.contains('landmark-card') && active.dataset.id != null) {
+      return { kind: 'landmark', id: active.dataset.id };
+    }
+    if (searchResults.contains(active)) return { kind: 'fallback' };
+    if (active === searchInput || searchForm.contains(active)) return { kind: 'search' };
+    return { kind: 'element', el: active };
+  }
+
+  function rememberFocus(fallback) {
+    pendingFocus = describeActiveElement() || fallback || null;
+  }
+
+  function captureFocusForLoad() {
+    if (pendingFocus) return;
+    pendingFocus = describeActiveElement();
+  }
+
+  function canReceiveFocus(el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    if (!document.contains(el) || el.hidden) return false;
+    if (typeof el.closest === 'function' && el.closest('[inert]')) return false;
+    let rects;
+    try {
+      rects = el.getClientRects();
+    } catch {
+      return false;
+    }
+    return Boolean(rects && rects.length > 0);
+  }
+
+  function restoreFocusAfterLoad() {
+    const target = pendingFocus;
+    pendingFocus = null;
+    if (target) {
+      if (target.kind === 'landmark') {
+        const card = cardById.get(String(target.id));
+        if (canReceiveFocus(card) && focusElement(card)) return;
+      } else if (target.kind === 'search') {
+        if (canReceiveFocus(searchInput) && focusElement(searchInput)) return;
+      } else if (target.kind === 'element') {
+        if (canReceiveFocus(target.el) && focusElement(target.el)) return;
+      }
+    } else if (!loadingOverlay.contains(document.activeElement)) {
+      return;
+    }
+
+    // Removed search results / collapsed sheets leave no visible panel target;
+    // fall back to the map canvas, then to the live status line.
+    const scene = document.getElementById('scene');
+    if (scene) {
+      if (!scene.hasAttribute('tabindex')) scene.setAttribute('tabindex', '-1');
+      if (focusElement(scene)) return;
+    }
+    if (!statusLine.hasAttribute('tabindex')) statusLine.setAttribute('tabindex', '-1');
+    focusElement(statusLine);
+  }
 
   /* ----------------------------- landmarks ----------------------------- */
 
@@ -349,6 +443,7 @@ export function initUI(options = {}) {
   }
 
   function pickLandmark(id) {
+    rememberFocus({ kind: 'landmark', id: String(id) });
     setActiveLandmark(id);
     clearSearchResults();
     collapseSheetIfMobile();
@@ -397,11 +492,15 @@ export function initUI(options = {}) {
   /* ------------------------------- search ------------------------------ */
 
   function setSearchBusy(busy) {
-    searchSubmit.disabled = busy;
-    searchSubmit.classList.toggle('is-busy', busy);
-    searchSubmit.setAttribute('aria-busy', busy ? 'true' : 'false');
-    searchSubmit.setAttribute('aria-label', busy ? '검색 중' : '검색');
-    searchInput.setAttribute('aria-busy', busy ? 'true' : 'false');
+    searchBusy = Boolean(busy);
+    // Keep the submit button focusable so keyboard/screen-reader focus is not
+    // dropped to <body> mid-search; the submit handler guards re-entry instead.
+    searchSubmit.disabled = false;
+    searchSubmit.setAttribute('aria-disabled', searchBusy ? 'true' : 'false');
+    searchSubmit.classList.toggle('is-busy', searchBusy);
+    searchSubmit.setAttribute('aria-busy', searchBusy ? 'true' : 'false');
+    searchSubmit.setAttribute('aria-label', '찾기');
+    searchInput.setAttribute('aria-busy', searchBusy ? 'true' : 'false');
   }
 
   function showSearchPending() {
@@ -449,6 +548,7 @@ export function initUI(options = {}) {
       }
 
       button.addEventListener('click', () => {
+        rememberFocus({ kind: 'fallback' });
         clearSearchResults();
         if (pick) pick(result);
       });
@@ -467,6 +567,7 @@ export function initUI(options = {}) {
 
   function handleResultPick(result) {
     if (!result) return;
+    if (!pendingFocus) rememberFocus({ kind: 'fallback' });
     if (result.name) searchInput.value = String(result.name);
     searchInput.blur();
     collapseSheetIfMobile();
@@ -475,6 +576,7 @@ export function initUI(options = {}) {
 
   searchForm.addEventListener('submit', async (event) => {
     event.preventDefault();
+    if (searchBusy) return;
     const query = searchInput.value.trim();
     if (!query) {
       toast('검색어를 입력해 주세요.');
@@ -498,12 +600,16 @@ export function initUI(options = {}) {
     }
   });
 
-  searchInput.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !searchResults.hidden) {
-      event.preventDefault();
-      clearSearchResults();
-    }
-  });
+  function handleSearchEscape(event) {
+    if (event.key !== 'Escape' || searchResults.hidden) return;
+    event.preventDefault();
+    const focusWasInResults = searchResults.contains(document.activeElement);
+    clearSearchResults();
+    if (focusWasInResults) focusElement(searchInput);
+  }
+
+  searchForm.addEventListener('keydown', handleSearchEscape);
+  searchResults.addEventListener('keydown', handleSearchEscape);
 
   searchInput.addEventListener('search', () => {
     if (searchInput.value.trim() === '' && !searchResults.hidden) {
@@ -540,6 +646,7 @@ export function initUI(options = {}) {
             toast('현재 위치를 가져오지 못했어요.');
             return;
           }
+          rememberFocus({ kind: 'element', el: locBtn });
           collapseSheetIfMobile();
           if (typeof onCoord === 'function') onCoord(lat, lon);
         },
@@ -590,12 +697,19 @@ export function initUI(options = {}) {
   function setLoading(showing, message) {
     const on = Boolean(showing);
     if (on) {
+      captureFocusForLoad();
       if (typeof message === 'string' && message.trim()) loadingMsg.textContent = message;
       errorBox.hidden = true;
+      loadingOverlay.classList.remove('is-hidden');
+      loadingOverlay.setAttribute('aria-hidden', 'false');
+      syncBackgroundInert();
+      focusElement(loadingOverlay);
+    } else {
+      loadingOverlay.classList.add('is-hidden');
+      syncBackgroundInert();
+      restoreFocusAfterLoad();
+      loadingOverlay.setAttribute('aria-hidden', 'true');
     }
-    loadingOverlay.classList.toggle('is-hidden', !on);
-    loadingOverlay.setAttribute('aria-hidden', on ? 'false' : 'true');
-    syncBackgroundInert();
   }
 
   function setReady(info) {
@@ -607,20 +721,21 @@ export function initUI(options = {}) {
     infoBuildings.textContent = Number.isFinite(buildings) ? buildings.toLocaleString('ko-KR') : '0';
     infoRoads.textContent = Number.isFinite(roads) ? roads.toLocaleString('ko-KR') : '0';
     infoSource.textContent = info.source ? String(info.source) : 'OpenStreetMap';
+    // After any successful load (including retry after a mobile error), tuck the
+    // sheet away so it no longer covers the canvas or touch joystick.
+    collapseSheetIfMobile();
   }
 
   function showError(message) {
     loadingOverlay.classList.add('is-hidden');
     loadingOverlay.setAttribute('aria-hidden', 'true');
     syncBackgroundInert();
-    errorMsg.textContent =
-      message == null || message === ''
-        ? '알 수 없는 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.'
-        : String(message);
+    pendingFocus = null;
+    errorMsg.textContent = sanitizeErrorMessage(message);
     errorBox.hidden = false;
     expandSheetIfMobile();
     panelBody.scrollTop = panelBody.scrollHeight;
-    try { errorRetry.focus({ preventScroll: true }); } catch { errorRetry.focus(); }
+    focusElement(errorRetry);
   }
 
   function toast(text) {
@@ -643,6 +758,7 @@ export function initUI(options = {}) {
   }
 
   errorRetry.addEventListener('click', () => {
+    rememberFocus({ kind: 'fallback' });
     errorBox.hidden = true;
     if (typeof onRetry === 'function') onRetry();
   });
@@ -702,7 +818,7 @@ export function initUI(options = {}) {
 
   function showWelcome() {
     if (!welcomeBackdrop.hidden) {
-      welcomeStart.focus({ preventScroll: true });
+      if (!focusElement(welcomeStart)) focusElement(welcomeClose);
       return;
     }
     lastFocus =
@@ -711,9 +827,7 @@ export function initUI(options = {}) {
         : null;
     welcomeBackdrop.hidden = false;
     syncBackgroundInert();
-    window.requestAnimationFrame(() => {
-      if (!welcomeBackdrop.hidden) welcomeStart.focus({ preventScroll: true });
-    });
+    if (!focusElement(welcomeStart)) focusElement(welcomeClose);
   }
 
   function hideWelcome() {
@@ -722,6 +836,12 @@ export function initUI(options = {}) {
     syncBackgroundInert();
     if (lastFocus && document.contains(lastFocus) && typeof lastFocus.focus === 'function') {
       lastFocus.focus({ preventScroll: true });
+    } else if (welcomeBackdrop.contains(document.activeElement)) {
+      try {
+        document.activeElement.blur();
+      } catch {
+        // Ignore blur failures on detached or non-blurrable elements.
+      }
     }
     lastFocus = null;
   }
@@ -731,6 +851,13 @@ export function initUI(options = {}) {
   welcomeBackdrop.addEventListener('click', (event) => {
     if (event.target === welcomeBackdrop) hideWelcome();
   });
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || welcomeBackdrop.hidden) return;
+      event.preventDefault();
+      hideWelcome();
+    });
+  }
   welcomeBackdrop.addEventListener('keydown', (event) => {
     if (welcomeBackdrop.hidden) return;
     if (event.key === 'Escape') {
@@ -766,7 +893,6 @@ export function initUI(options = {}) {
   setSheetCollapsed(isMobileLayout());
   setActiveLandmark(null);
   showWelcome();
-
   return {
     setStatus,
     setLoading,

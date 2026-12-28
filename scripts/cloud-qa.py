@@ -128,8 +128,20 @@ def capture_desktop(browser, url, tag):
     page.locator('.landmark-card', has_text="광화문").click()
     wait_place(page, "광화문")
     page.screenshot(path=str(SHOTS / f"{tag}-gwanghwamun-walk.png"), timeout=120_000)
+    # Hongdae before/after capture (realism pass).
+    page.locator('.landmark-card', has_text="홍대입구").click()
+    wait_place(page, "홍대입구")
+    page.screenshot(path=str(SHOTS / f"{tag}-hongdae-walk.png"), timeout=120_000)
     page.close()
     return errors
+
+
+def ensure_sheet_open(page):
+    panel = page.locator("#panel")
+    if "is-collapsed" in (panel.get_attribute("class") or ""):
+        page.locator("#sheet-toggle").click()
+        page.wait_for_timeout(350)
+    page.locator("#landmark-list").scroll_into_view_if_needed()
 
 
 def capture_phone(browser, url, tag):
@@ -145,6 +157,13 @@ def capture_phone(browser, url, tag):
     page.goto(url, wait_until="domcontentloaded", timeout=60_000)
     wait_ready(page)
     page.screenshot(path=str(SHOTS / f"{tag}-phone-myeongdong.png"), timeout=120_000)
+    try:
+        ensure_sheet_open(page)
+        page.locator('.landmark-card', has_text="홍대입구").click()
+        wait_place(page, "홍대입구")
+        page.screenshot(path=str(SHOTS / f"{tag}-phone-hongdae.png"), timeout=120_000)
+    except Exception as exc:
+        errors.append(f"phone-hongdae: {str(exc)[:240]}")
     ctx.close()
     return errors
 
@@ -197,10 +216,10 @@ def run_visual(mode):
             browser = launch_browser(p)
             if mode == "desktop":
                 fn = capture_desktop
-                pages = ["myeongdong-walk", "myeongdong-orbit", "gwanghwamun-walk"]
+                pages = ["myeongdong-walk", "myeongdong-orbit", "gwanghwamun-walk", "hongdae-walk"]
             else:
                 fn = capture_phone
-                pages = ["phone-myeongdong"]
+                pages = ["phone-myeongdong", "phone-hongdae"]
 
             if before_url:
                 result["before_errors"] = fn(browser, before_url, "before")
