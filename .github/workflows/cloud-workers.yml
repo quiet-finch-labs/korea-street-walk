@@ -157,7 +157,7 @@ jobs:
 
       - name: Export patch excluding docs/artifacts
         run: |
-          git add -A -- . ':(exclude)docs' ':(exclude)cloud-artifacts'
+          git add -A -- . ':(exclude)docs'
           if git diff --cached --quiet; then
             : > cloud-artifacts/fix.patch
             echo "No code changes from ${{ matrix.id }}"
