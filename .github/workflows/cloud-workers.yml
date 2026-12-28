@@ -248,10 +248,10 @@ jobs:
               echo
             done
           } > pr-body.md
-          existing=$(gh pr list --head "$BRANCH" --base main --json number --jq '.[0].number' || true)
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main --json number --jq '.[0].number' || true)
           if [ -n "$existing" ]; then
             echo "PR #$existing already exists"
-            gh pr comment "$existing" --body-file pr-body.md || true
+            gh pr comment "$existing" --repo "$GITHUB_REPOSITORY" --body-file pr-body.md || true
           else
-            gh pr create --base main --head "$BRANCH" --title "AAA 렌더링 파이프라인 업그레이드 (클라우드 병렬 검증)" --body-file pr-body.md
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --title "AAA 렌더링 파이프라인 업그레이드 (클라우드 병렬 검증)" --body-file pr-body.md
           fi
