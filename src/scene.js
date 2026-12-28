@@ -737,7 +737,8 @@ export function createStreetScene({ canvas } = {}) {
     clearWorld();
     groundGeometry.dispose();
     groundMaterial.dispose();
-    scene.remove(ground, hemisphere, sun, sun.target, ambient);
+    scene.remove(ground, hemisphere, sun, sun.target, ambient, fill);
+    if (facadeTexture) facadeTexture.dispose();
     renderer.dispose();
   }
 

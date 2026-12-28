@@ -1,5 +1,5 @@
 // OpenStreetMap data layer: Overpass fetch, normalization to the world schema
-// described in docs/CONTRACT.md, and bundled dataset loading.
+// described in CONTRACT.md, and bundled dataset loading.
 import { createProjection } from './geo.js';
 import { OVERPASS_ENDPOINTS } from './config.js';
 
@@ -196,7 +196,7 @@ function toLine(latLons, projection) {
 
 function getLatLonGeometry(element, nodeIndex) {
   if (Array.isArray(element.geometry) && element.geometry.length) {
-    return cleanLatLonPoints(element.geometry.map((g) => [g.lat, g.lon]));
+    return cleanLatLonPoints(element.geometry.map((g) => [g && g.lat, g && g.lon]));
   }
   if (Array.isArray(element.nodes) && element.nodes.length) {
     const points = [];
@@ -228,7 +228,7 @@ function elementId(element) {
   return element.id != null ? element.id : null;
 }
 
-// Normalize raw Overpass elements into the world object from docs/CONTRACT.md.
+// Normalize raw Overpass elements into the world object from CONTRACT.md.
 export function normalizeOsm(elements, center, radius) {
   const list = Array.isArray(elements) ? elements : [];
   const projection = createProjection(center.lat, center.lon);
@@ -519,7 +519,7 @@ export async function fetchOsmElements({
       }
       return json.elements;
     } catch (err) {
-      if (signal?.aborted || err?.name === 'AbortError') throw abortError(signal?.reason);
+      if (signal?.aborted) throw abortError(signal?.reason);
       errors.push(`${describeEndpoint(endpoint)}: ${err?.message || err}`);
     }
   }
@@ -549,7 +549,7 @@ async function loadBundledWorld(file, { fetchImpl, baseUrl, signal }) {
   if (!data || typeof data !== 'object' || !Array.isArray(data.buildings)) {
     throw new Error('번들 데이터 형식이 올바르지 않아요.');
   }
-  return data;
+  return { ...data, live: false };
 }
 
 // Load a world either from a bundled dataset (data/<file>.json) or live from
@@ -574,5 +574,7 @@ export async function loadWorld({
   }
 
   const elements = await fetchOsmElements({ lat, lon, radius, signal, fetchImpl });
-  return normalizeOsm(elements, { lat, lon }, radius);
+  const world = normalizeOsm(elements, { lat, lon }, radius);
+  world.live = true;
+  return world;
 }

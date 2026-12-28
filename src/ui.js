@@ -611,6 +611,7 @@ export function initUI(options = {}) {
     errorBox.hidden = false;
     expandSheetIfMobile();
     panelBody.scrollTop = panelBody.scrollHeight;
+    try { errorRetry.focus({ preventScroll: true }); } catch { errorRetry.focus(); }
   }
 
   function toast(text) {
@@ -657,6 +658,19 @@ export function initUI(options = {}) {
 
   /* -------------------------------- welcome ---------------------------- */
 
+  function setWelcomeBackgroundInert(inert) {
+    const nodes = [
+      document.getElementById('scene'),
+      panel,
+      hintBar,
+      document.getElementById('place-chip'),
+    ];
+    for (const node of nodes) {
+      if (!node || !('inert' in node)) continue;
+      node.inert = inert;
+    }
+  }
+
   function showWelcome() {
     if (!welcomeBackdrop.hidden) {
       welcomeStart.focus({ preventScroll: true });
@@ -667,6 +681,7 @@ export function initUI(options = {}) {
         ? document.activeElement
         : null;
     welcomeBackdrop.hidden = false;
+    setWelcomeBackgroundInert(true);
     window.requestAnimationFrame(() => {
       if (!welcomeBackdrop.hidden) welcomeStart.focus({ preventScroll: true });
     });
@@ -675,6 +690,7 @@ export function initUI(options = {}) {
   function hideWelcome() {
     if (welcomeBackdrop.hidden) return;
     welcomeBackdrop.hidden = true;
+    setWelcomeBackgroundInert(false);
     if (lastFocus && document.contains(lastFocus) && typeof lastFocus.focus === 'function') {
       lastFocus.focus({ preventScroll: true });
     }
