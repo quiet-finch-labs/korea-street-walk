@@ -782,6 +782,25 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
   const prevClearColor = new THREE.Color();
   const MOBILE_SSR_NORMAL_SCALE = 0.5;
 
+  // Stationary-camera detection: TAA sub-pixel jitter must stop once the view
+  // is still, otherwise the persistent Halton offset keeps the whole image
+  // oscillating instead of converging to a rock-solid frame.
+  const prevCameraInverse = new THREE.Matrix4();
+  const prevCameraProjection = new THREE.Matrix4();
+  let stationaryFrames = 0;
+  let cameraPoseSeeded = false;
+
+  function matricesNearlyEqual(a, b) {
+    const ae = a.elements;
+    const be = b.elements;
+    for (let i = 0; i < 16; i++) {
+      const diff = Math.abs(ae[i] - be[i]);
+      const mag = Math.max(1, Math.abs(ae[i]), Math.abs(be[i]));
+      if (diff > 1e-6 * mag) return false;
+    }
+    return true;
+  }
+
   function applySSRMobileTargetScale(w, h) {
     if (!mobile) return;
     const nw = Math.max(2, Math.round(w * MOBILE_SSR_NORMAL_SCALE));
@@ -837,6 +856,10 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
     invCurrVP.identity();
     currUnjitteredVP.identity();
     prevUnjitteredVP.identity();
+    stationaryFrames = 0;
+    cameraPoseSeeded = false;
+    prevCameraInverse.identity();
+    prevCameraProjection.identity();
     taaPass.reset();
     aoPass.depthTexture = depthTexture;
   }
@@ -848,14 +871,34 @@ export function createPostPipeline({ renderer, scene, camera, width, height, mob
     const H = renderHeight;
     const proj = camera.projectionMatrix;
 
+    // Detect a still camera before applying jitter. Compare the unjittered
+    // projection and the view matrix against last frame's copies.
+    const poseUnchanged =
+      cameraPoseSeeded &&
+      matricesNearlyEqual(camera.matrixWorldInverse, prevCameraInverse) &&
+      matricesNearlyEqual(proj, prevCameraProjection);
+    if (!poseUnchanged) {
+      stationaryFrames = 0;
+    } else {
+      stationaryFrames++;
+    }
+    const stationary = poseUnchanged && stationaryFrames >= 2;
+    prevCameraInverse.copy(camera.matrixWorldInverse);
+    prevCameraProjection.copy(proj);
+    cameraPoseSeeded = true;
+
     // Unjittered current view-projection: used for motion vectors so sub-pixel
     // jitter does not show up as camera motion.
     currUnjitteredVP.multiplyMatrices(proj, camera.matrixWorldInverse);
     const prevUnjitteredForPass = firstFrame ? currUnjitteredVP : prevUnjitteredVP;
 
-    const jx = halton(jitterIndex + 1, 2) - 0.5;
-    const jy = halton(jitterIndex + 1, 3) - 0.5;
-    jitterIndex = (jitterIndex + 1) % 8;
+    let jx = 0;
+    let jy = 0;
+    if (!stationary) {
+      jx = halton(jitterIndex + 1, 2) - 0.5;
+      jy = halton(jitterIndex + 1, 3) - 0.5;
+      jitterIndex = (jitterIndex + 1) % 8;
+    }
 
     const ex = (2 * jx) / W;
     const ey = (2 * jy) / H;

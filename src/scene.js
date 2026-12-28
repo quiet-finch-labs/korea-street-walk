@@ -15,14 +15,14 @@ const MAX_BUILDING_HEIGHT = 320;
 
 // Floor height / bay width ranges (meters) are sampled deterministically per building.
 const STYLE_FLOOR_RANGE = {
-  office: [3.5, 4.1],
-  commercial: [3.15, 4.05],
-  apartment: [2.9, 3.25],
-  house: [2.85, 3.4],
-  hanok: [2.75, 3.2],
-  church: [4.0, 5.0],
-  school: [3.45, 3.9],
-  industrial: [4.3, 5.2],
+  office: [3.4, 4.35],
+  commercial: [3.05, 4.3],
+  apartment: [2.8, 3.45],
+  house: [2.75, 3.55],
+  hanok: [2.7, 3.25],
+  church: [3.9, 5.2],
+  school: [3.35, 4.0],
+  industrial: [4.1, 5.4],
 };
 const STYLE_BAY_RANGE = {
   office: [2.3, 3.2],
@@ -33,6 +33,14 @@ const STYLE_BAY_RANGE = {
   church: [3.0, 4.0],
   school: [3.8, 5.2],
   industrial: [3.8, 5.2],
+};
+// Fallback widths (meters) when a road has no `width` tag.
+const ROAD_DEFAULT_WIDTHS = {
+  motorway: 16, motorway_link: 8, trunk: 14, trunk_link: 8,
+  primary: 12, primary_link: 8, secondary: 10, secondary_link: 7,
+  tertiary: 9, tertiary_link: 6, residential: 7, unclassified: 6,
+  living_street: 5, service: 5, track: 5, pedestrian: 5,
+  footway: 2.5, path: 2, steps: 2, cycleway: 2.5,
 };
 const KIND_DEFAULT_HEIGHTS = {
   unknown: 9,
@@ -51,13 +59,22 @@ const KIND_DEFAULT_HEIGHTS = {
 
 // Muted realistic facade palette (sRGB hex values, converted to linear vertex colors).
 const BODY_PALETTE = [
+  // Muted brick / clay tones.
   0xa96552, 0x9c5a4b, 0xb56e58, 0x8e4e3f, 0xb47a63,
-  0xc07a5a, 0xb58962, 0xc9956b,
+  0xc07a5a, 0xb58962, 0xc9956b, 0xa4715c, 0x8d6250, 0xb98a70,
+  // Warm plaster / stone / cream.
   0xd8c7a8, 0xe2d5bd, 0xc9b89a, 0xd6c2a0, 0xbfae94,
+  0xcbb9a1, 0xd7cbb6, 0xb5a48f, 0xc2b19a, 0xe0d4c0,
+  // Cool concrete / render / slate.
   0xb9b2a5, 0xa7a29a, 0xcfd2d0, 0x99a1a6, 0x8f969b, 0xe4e2dc, 0xd9dad6,
+  0xc4c7c5, 0x9aa0a0, 0x7e878b, 0xb6bbb8, 0xa8a39b,
+  // Muted sage / teal / sand accents.
   0xa8b5a2, 0x9eb0b8, 0xb7c2c9, 0xc3b5a9, 0xc9a9a2, 0xd4c6b1, 0xa0aeb1,
-  0x846c58, 0x705d4d, 0x6f6a63,
-  0x7f9fa8, 0x9aa87f, 0xc2a07a, 0xb08974,
+  0x8ea3a6, 0x9ba58f, 0xc7b79f, 0x93a0a3,
+  // Darker wood / brown greys.
+  0x846c58, 0x705d4d, 0x6f6a63, 0x7b6a5c, 0x5f6468,
+  // Washed pastels.
+  0x7f9fa8, 0x9aa87f, 0xc2a07a, 0xb08974, 0xaba9a0,
 ].map((h) => new THREE.Color(h));
 const GAMCHEON_PALETTE = [
   0x9ec4d8, 0xe7b7b9, 0xb9d6a2, 0xe9d59a, 0xc3b0d4, 0xf0dcc0, 0xa9c7c0, 0xe6a58d,
@@ -77,6 +94,12 @@ const STORE_TINT_PALETTE = [
 const TANK_PALETTE = [0xd9a441, 0xc9cac5, 0x5b84a3, 0xe6e1d4, 0xb86b3c, 0x8a9a7c].map((h) => new THREE.Color(h));
 const AC_PALETTE = [0xe2e1dc, 0xcfd1cf, 0xb9bec2, 0xe8e4d8].map((h) => new THREE.Color(h));
 const PENTHOUSE_PALETTE = [0xb9b4a8, 0xa6a29a, 0xc7c0b2, 0x8e9194].map((h) => new THREE.Color(h));
+const AWNING_PALETTE = [
+  0x7a3b33, 0x2f5a45, 0x385a72, 0xb8933a, 0x8c8378, 0x5e6e63, 0x9c4f3f, 0x3f5e7a, 0x6b6f72,
+].map((h) => new THREE.Color(h));
+const BALCONY_PALETTE = [
+  0xd6d0c3, 0xc2bcb0, 0xb6b1a6, 0xd9d3c8, 0x9e9a91, 0xcfc7b6,
+].map((h) => new THREE.Color(h));
 
 const ROAD_MATERIAL = {
   motorway: 'major',
@@ -284,6 +307,80 @@ function detectRegion(world) {
     hongdae,
     myeongdong,
   };
+}
+
+// Parse an OSM/CSS colour value into a linear THREE.Color; returns null when
+// the tag is missing or unrecognised so callers can fall back to the palette.
+function parseColorValue(value) {
+  if (value == null) return null;
+  let raw = Array.isArray(value) ? value[0] : value;
+  if (raw == null) return null;
+  raw = String(raw).split(/[;]/)[0].trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  const isFunc = /^(#|rgb\(|rgba\(|hsl\(|hsla\()/.test(lower);
+  const named = THREE.Color.NAMES && THREE.Color.NAMES[lower];
+  if (!isFunc && !named) return null;
+  const c = new THREE.Color();
+  try {
+    c.setStyle(raw);
+  } catch {
+    return null;
+  }
+  if (!Number.isFinite(c.r) || !Number.isFinite(c.g) || !Number.isFinite(c.b)) return null;
+  return c;
+}
+
+// Normalise a building.material tag to one of the facade families.
+function parseMaterialWord(value) {
+  if (value == null) return '';
+  const raw = Array.isArray(value) ? value.join(';') : String(value);
+  const s = raw.toLowerCase();
+  if (!s.trim()) return '';
+  if (/glass|glazing|window/.test(s)) return 'glass';
+  if (/metal|steel|alumin|zinc|tin/.test(s)) return 'metal';
+  if (/brick/.test(s)) return 'brick';
+  if (/stone|granite|marble|slate|rock|masonry/.test(s)) return 'stone';
+  if (/wood|timber|log|bamboo/.test(s)) return 'wood';
+  if (/tile|ceramic/.test(s)) return 'tile';
+  if (/stucco|plaster|render|mud|adobe|daub/.test(s)) return 'stucco';
+  if (/concrete|cement/.test(s)) return 'concrete';
+  return '';
+}
+
+// Which facade atlas cell best matches a material tag for each style.
+const MATERIAL_CELL_VARIANTS = {
+  brick: { commercial: [0], house: [0, 3], apartment: [2], office: [3], church: [1], hanok: [0], school: [1], industrial: [1] },
+  tile: { commercial: [1], house: [1], apartment: [2], office: [1], church: [1], hanok: [0], school: [1], industrial: [1] },
+  stucco: { commercial: [2], house: [1], apartment: [0, 3], office: [1], church: [1], hanok: [0], school: [1], industrial: [1] },
+  concrete: { commercial: [2], house: [1], apartment: [1, 3], office: [1], church: [1], hanok: [0], school: [1], industrial: [0] },
+  glass: { commercial: [3], house: [1], apartment: [2], office: [0, 2], church: [1], hanok: [0], school: [0], industrial: [0] },
+  metal: { commercial: [3], house: [1], apartment: [2], office: [2], church: [1], hanok: [0], school: [0], industrial: [0] },
+  stone: { commercial: [2], house: [2], apartment: [1], office: [3], church: [2], hanok: [0], school: [1], industrial: [0] },
+  wood: { commercial: [2], house: [3], apartment: [0], office: [1], church: [1], school: [1], hanok: [0, 3], industrial: [1] },
+};
+
+function parseRoofShape(value) {
+  if (value == null) return '';
+  const raw = Array.isArray(value) ? value.join(' ') : String(value);
+  const s = raw.toLowerCase();
+  if (!s.trim()) return '';
+  if (/sawtooth/.test(s)) return 'sawtooth';
+  if (/gambrel|gable|gabled/.test(s)) return 'gable';
+  if (/skillion|shed|lean[-_ ]?to|mono[-_ ]?pitch/.test(s)) return 'shed';
+  if (/hipped|hip|pyramid|mansard|conical|dome|onion/.test(s)) return 'hip';
+  if (/flat|terrace/.test(s)) return 'flat';
+  return '';
+}
+
+function parseSidewalkSides(road) {
+  const raw = road?.sidewalk;
+  const tag = String(Array.isArray(raw) ? raw[0] ?? '' : raw ?? '').trim().toLowerCase();
+  if (tag === 'no' || tag === 'none' || tag === 'false' || tag === '0') return [];
+  if (tag === 'left') return [-1];
+  if (tag === 'right') return [1];
+  // both / yes / separate / missing: build on both sides.
+  return [-1, 1];
 }
 
 function pickFloors(r, weights) {
@@ -1098,6 +1195,201 @@ function makeSawtoothRoofGeometry(ring, baseY, teeth, rise) {
   return geom;
 }
 
+// Hipped / pyramidal roof built from the oriented footprint rectangle.
+function makeHipRoofGeometry(ring, baseY, overhang, rise) {
+  const f = footprintFrame(ring);
+  const u0 = f.minU - overhang;
+  const u1 = f.maxU + overhang;
+  const v0 = f.minV - overhang;
+  const v1 = f.maxV + overhang;
+  const vm = (v0 + v1) / 2;
+  const ridgeY = baseY + rise;
+  const positions = [];
+  const normals = [];
+  const uvs = [];
+  const addTri = (pa, pb, pc, ua, ub, uc) => {
+    let b = pb, c = pc, ubv = ub, ucv = uc;
+    const ux = b[0] - pa[0], uy = b[1] - pa[1], uz = b[2] - pa[2];
+    const vx = c[0] - pa[0], vy = c[1] - pa[1], vz = c[2] - pa[2];
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    nx /= len; ny /= len; nz /= len;
+    if (ny < 0) {
+      b = pc; c = pb; ubv = uc; ucv = ub;
+      nx = -nx; ny = -ny; nz = -nz;
+    }
+    for (const [p, uv] of [[pa, ua], [b, ubv], [c, ucv]]) {
+      positions.push(p[0], p[1], p[2]);
+      normals.push(nx, ny, nz);
+      uvs.push(uv[0], uv[1]);
+    }
+  };
+  const halfU = (u1 - u0) / 2;
+  const halfV = (v1 - v0) / 2;
+  let inset = Math.min(halfV, halfU);
+  if (inset > halfU * 0.94) inset = halfU * 0.94;
+  const pyramid = inset >= halfU * 0.93;
+  const uvOf = (u, v) => [u / 2.4, v / 2.4];
+  const A = f.toWorld(u0, v0, baseY);
+  const B = f.toWorld(u1, v0, baseY);
+  const C = f.toWorld(u1, v1, baseY);
+  const D = f.toWorld(u0, v1, baseY);
+  const uvA = uvOf(u0, v0), uvB = uvOf(u1, v0), uvC = uvOf(u1, v1), uvD = uvOf(u0, v1);
+  if (pyramid) {
+    const um = (u0 + u1) / 2;
+    const apex = f.toWorld(um, vm, ridgeY);
+    const uvP = uvOf(um, vm);
+    addTri(A, B, apex, uvA, uvB, uvP);
+    addTri(B, C, apex, uvB, uvC, uvP);
+    addTri(C, D, apex, uvC, uvD, uvP);
+    addTri(D, A, apex, uvD, uvA, uvP);
+  } else {
+    const r0 = u0 + inset;
+    const r1 = u1 - inset;
+    const R0 = f.toWorld(r0, vm, ridgeY);
+    const R1 = f.toWorld(r1, vm, ridgeY);
+    const uvR0 = uvOf(r0, vm), uvR1 = uvOf(r1, vm);
+    addTri(A, B, R1, uvA, uvB, uvR1);
+    addTri(A, R1, R0, uvA, uvR1, uvR0);
+    addTri(D, C, R1, uvD, uvC, uvR1);
+    addTri(D, R1, R0, uvD, uvR1, uvR0);
+    addTri(B, C, R1, uvB, uvC, uvR1);
+    addTri(D, A, R0, uvD, uvA, uvR0);
+  }
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  return geom;
+}
+
+function makeShedRoofGeometry(ring, baseY, overhang, rise) {
+  const f = footprintFrame(ring);
+  const u0 = f.minU - overhang;
+  const u1 = f.maxU + overhang;
+  const v0 = f.minV - overhang;
+  const v1 = f.maxV + overhang;
+  const positions = [];
+  const normals = [];
+  const uvs = [];
+  const addTri = (pa, pb, pc, ua, ub, uc, outward) => {
+    let b = pb, c = pc, ubv = ub, ucv = uc;
+    const ux = b[0] - pa[0], uy = b[1] - pa[1], uz = b[2] - pa[2];
+    const vx = c[0] - pa[0], vy = c[1] - pa[1], vz = c[2] - pa[2];
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    nx /= len; ny /= len; nz /= len;
+    const flip = outward === 'up'
+      ? ny < 0
+      : (nx * outward[0] + ny * outward[1] + nz * outward[2]) < 0;
+    if (flip) {
+      b = pc; c = pb; ubv = uc; ucv = ub;
+      nx = -nx; ny = -ny; nz = -nz;
+    }
+    for (const [p, uv] of [[pa, ua], [b, ubv], [c, ucv]]) {
+      positions.push(p[0], p[1], p[2]);
+      normals.push(nx, ny, nz);
+      uvs.push(uv[0], uv[1]);
+    }
+  };
+  const uvOf = (u, v) => [u / 2.4, v / 2.4];
+  const A = f.toWorld(u0, v0, baseY);
+  const B = f.toWorld(u1, v0, baseY);
+  const C = f.toWorld(u1, v1, baseY + rise);
+  const D = f.toWorld(u0, v1, baseY + rise);
+  const E = f.toWorld(u0, v1, baseY);
+  const F = f.toWorld(u1, v1, baseY);
+  const uvA = uvOf(u0, v0), uvB = uvOf(u1, v0), uvC = uvOf(u1, v1), uvD = uvOf(u0, v1);
+  addTri(A, B, C, uvA, uvB, uvC, 'up');
+  addTri(A, C, D, uvA, uvC, uvD, 'up');
+  const outV = [f.pe, 0, -f.pn];
+  const outU = [f.de, 0, -f.dn];
+  const outNegU = [-f.de, 0, f.dn];
+  addTri(E, F, C, uvD, uvC, uvC, outV);
+  addTri(E, C, D, uvD, uvC, uvD, outV);
+  addTri(A, E, D, uvA, uvD, uvD, outNegU);
+  addTri(B, F, C, uvB, uvC, uvC, outU);
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  return geom;
+}
+
+function signedAreaEN(ring) {
+  let area = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const p = ring[i];
+    const q = ring[(i + 1) % ring.length];
+    area += p[0] * q[1] - q[0] * p[1];
+  }
+  return area / 2;
+}
+
+// Inward offset of a convex footprint ring (used for upper-floor setbacks).
+function insetConvexRing(ring, inset) {
+  if (!(inset > 0) || !ringIsConvex(ring)) return null;
+  const n = ring.length;
+  const ccw = signedAreaEN(ring) > 0;
+  const lines = [];
+  for (let i = 0; i < n; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % n];
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-5) return null;
+    const ux = dx / len, uy = dy / len;
+    const nx = ccw ? -uy : uy;
+    const ny = ccw ? ux : -ux;
+    lines.push({
+      px: a[0] + nx * inset,
+      py: a[1] + ny * inset,
+      ux, uy, nx, ny,
+    });
+  }
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const prev = lines[(i - 1 + n) % n];
+    const cur = lines[i];
+    const det = prev.ux * cur.uy - prev.uy * cur.ux;
+    if (Math.abs(det) < 1e-6) {
+      out.push([ring[i][0] + cur.nx * inset, ring[i][1] + cur.ny * inset]);
+      continue;
+    }
+    const t = ((cur.px - prev.px) * cur.uy - (cur.py - prev.py) * cur.ux) / det;
+    out.push([prev.px + prev.ux * t, prev.py + prev.uy * t]);
+  }
+  const origArea = ringArea(ring);
+  if (!(ringArea(out) > origArea * 0.25)) return null;
+  const sign = Math.sign(signedAreaEN(ring));
+  if (Math.sign(signedAreaEN(out)) !== sign) return null;
+  if (!ringIsConvex(out)) return null;
+  return out;
+}
+
+// Edge midpoint, unit direction and outward normal in OSM [east, north] coords.
+function edgeFrame(a, b, ring) {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-5) return null;
+  const de = dx / len;
+  const dn = dy / len;
+  const midE = (a[0] + b[0]) / 2;
+  const midN = (a[1] + b[1]) / 2;
+  let ne = dn;
+  let nn = -de;
+  if (pointInPolygon(midE + ne * 0.5, midN + nn * 0.5, ring)) {
+    ne = -ne;
+    nn = -nn;
+  }
+  return { len, de, dn, ne, nn, midE, midN };
+}
+
 export function createStreetScene({ canvas } = {}) {
   if (!canvas) throw new Error('createStreetScene: canvas is required');
 
@@ -1135,8 +1427,8 @@ export function createStreetScene({ canvas } = {}) {
   worldRoot.name = 'world';
   scene.add(worldRoot);
 
-  let worldLabelTexture = null;
-  let worldLabelMaterial = null;
+  // Real-name sign atlases (one per 32-name batch) live for the current world.
+  let labelAtlases = [];
   let envMapTexture = null;
 
   // Assigns the PMREM environment directly to PBR materials so each material's
@@ -1391,8 +1683,8 @@ export function createStreetScene({ canvas } = {}) {
   function getSidewalkMaterial() {
     return material('sidewalk', () => {
       const mat = pbrFromSurface(textures.surfaces.sidewalk, {
-        color: 0xf2ede4,
-        normalScale: 1.85,
+        color: 0xf1ece2,
+        normalScale: 2.15,
         envMapIntensity: 0.55,
         side: THREE.DoubleSide,
       });
@@ -1668,7 +1960,7 @@ export function createStreetScene({ canvas } = {}) {
         envTexture = null;
         scene.environment = null;
         for (const mat of materials.values()) applyEnvMapToMaterial(mat);
-        if (worldLabelMaterial) applyEnvMapToMaterial(worldLabelMaterial);
+        for (const entry of labelAtlases) applyEnvMapToMaterial(entry.material);
         scene.traverse((node) => {
           const mat = node.material;
           if (Array.isArray(mat)) {
@@ -1778,14 +2070,11 @@ export function createStreetScene({ canvas } = {}) {
     }
     ssrTargets.length = 0;
     waterMaterial = null;
-    if (worldLabelMaterial) {
-      worldLabelMaterial.dispose();
-      worldLabelMaterial = null;
+    for (const entry of labelAtlases) {
+      entry.material?.dispose();
+      entry.texture?.dispose();
     }
-    if (worldLabelTexture) {
-      worldLabelTexture.dispose();
-      worldLabelTexture = null;
-    }
+    labelAtlases = [];
     lastSunX = NaN;
     lastSunZ = NaN;
     shadowDirty = true;
@@ -1979,7 +2268,7 @@ export function createStreetScene({ canvas } = {}) {
   function addBuilding(info, context, groups, buildingIdx) {
     const { building, ring, area, cx: cxN, cy: cyN } = info;
     const hash = hash01(`${building?.id ?? ''}:${building?.kind ?? ''}`);
-    const classified = classifyBuilding(building, ring, context, hash, cxN, cyN);
+    const classified = info.classified || classifyBuilding(building, ring, context, hash, cxN, cyN);
     if (!classified) return;
     const { style, height, minHeight, floorHeight, bayWidth, key } = classified;
     const r = (salt) => hash01(`${key}:${salt}`);
@@ -1989,13 +2278,30 @@ export function createStreetScene({ canvas } = {}) {
       wallGroups, roofGroups, storeGroups, trimGroups, propGroups, signGroups,
     } = groups;
 
-    let bodyColor = pickColor(BODY_PALETTE, r('color'));
-    if (context.gamcheon && (style === 'house' || style === 'apartment') && r('gc') < 0.78) {
-      bodyColor = pickColor(GAMCHEON_PALETTE, r('gccolor'));
+    const materialWord = parseMaterialWord(building?.material ?? building?.buildingMaterial);
+    const explicitColor = parseColorValue(
+      building?.color ?? building?.colour ?? building?.facadeColor ?? building?.facade_colour,
+    );
+    const explicitRoofShape = parseRoofShape(building?.roofShape ?? building?.roof_shape);
+
+    // Facade colour: explicit OSM colour wins; otherwise pick from a muted
+    // palette (with region-specific pastels in Gamcheon and neighbour-aware
+    // de-duplication to avoid repeated facades side by side).
+    let bodyPalette = BODY_PALETTE;
+    let bodyIdx = Math.floor(r('color') * BODY_PALETTE.length) % BODY_PALETTE.length;
+    const gamcheonColor = !explicitColor && context.gamcheon &&
+      (style === 'house' || style === 'apartment') && r('gc') < 0.78;
+    if (gamcheonColor) {
+      bodyPalette = GAMCHEON_PALETTE;
+      bodyIdx = Math.floor(r('gccolor') * GAMCHEON_PALETTE.length) % GAMCHEON_PALETTE.length;
     }
-    const trimColor = pickColor(TRIM_PALETTE, r('trim'));
-    const roofFlatColor = pickColor(ROOF_FLAT_PALETTE, r('roofflat'));
-    const roofTileColor = pickColor(ROOF_TILE_PALETTE, r('rooftile'));
+    let bodyColor = explicitColor || bodyPalette[bodyIdx];
+    let trimIdx = Math.floor(r('trim') * TRIM_PALETTE.length) % TRIM_PALETTE.length;
+    let trimColor = pickColor(TRIM_PALETTE, r('trim'));
+    let roofFlatIdx = Math.floor(r('roofflat') * ROOF_FLAT_PALETTE.length) % ROOF_FLAT_PALETTE.length;
+    let roofTileIdx = Math.floor(r('rooftile') * ROOF_TILE_PALETTE.length) % ROOF_TILE_PALETTE.length;
+    let roofFlatColor = ROOF_FLAT_PALETTE[roofFlatIdx];
+    let roofTileColor = ROOF_TILE_PALETTE[roofTileIdx];
 
     // Storefront band (ground floor shops).
     let storeEligible = style === 'commercial' || style === 'office';
@@ -2014,7 +2320,50 @@ export function createStreetScene({ canvas } = {}) {
 
     const facadeTex = textures.facades[style];
     const cellCount = facadeTex.cols * facadeTex.rows;
-    const cellVariant = Math.floor(r('cell') * cellCount) % cellCount;
+    let cellVariant = Math.floor(r('cell') * cellCount) % cellCount;
+    let materialCells = null;
+    if (materialWord) {
+      const allowed = MATERIAL_CELL_VARIANTS[materialWord]?.[style];
+      if (allowed && allowed.length) {
+        materialCells = allowed;
+        cellVariant = allowed[Math.floor(r('matcell') * allowed.length) % allowed.length] % cellCount;
+      }
+    }
+    let storeVariant = Math.floor(r('store') * 4) % 4;
+
+    // Nudge adjacent buildings away from identical facade variants / colours.
+    if (context.placedFacades && context.placedFacades.length) {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        let cellDup = false;
+        let colorDup = false;
+        for (let pi = context.placedFacades.length - 1; pi >= 0; pi--) {
+          const prev = context.placedFacades[pi];
+          const dist = Math.hypot(prev.e - cxN, prev.n - cyN);
+          if (dist > 30) continue;
+          if (prev.style === style && prev.cellVariant === cellVariant) cellDup = true;
+          if (!explicitColor && prev.colorHex === bodyColor.getHex()) colorDup = true;
+          if (cellDup && (colorDup || explicitColor)) break;
+        }
+        if (!cellDup && !colorDup) break;
+        if (cellDup) {
+          if (materialCells && materialCells.length > 1) {
+            const cur = materialCells.indexOf(cellVariant);
+            cellVariant = materialCells[(cur + 1 + attempt) % materialCells.length] % cellCount;
+          } else if (!materialCells || materialCells.length === 0) {
+            cellVariant = (cellVariant + 1 + attempt) % cellCount;
+          }
+        }
+        if (colorDup && bodyPalette.length) {
+          bodyIdx = (bodyIdx + 7 + attempt * 3) % bodyPalette.length;
+          bodyColor = bodyPalette[bodyIdx];
+        }
+      }
+    }
+    // Ensure trim / roof picks are indexed (kept deterministic per building).
+    trimColor = TRIM_PALETTE[trimIdx];
+    roofFlatColor = ROOF_FLAT_PALETTE[roofFlatIdx];
+    roofTileColor = ROOF_TILE_PALETTE[roofTileIdx];
+
     const cellCol = cellVariant % facadeTex.cols;
     const cellRow = Math.floor(cellVariant / facadeTex.cols);
     const wallAtlas = [
@@ -2025,7 +2374,6 @@ export function createStreetScene({ canvas } = {}) {
     ];
     const wallMat = getWallMaterial(style);
     const wallKey = `wall:${style}`;
-    const storeVariant = Math.floor(r('store') * 4) % 4;
     const storeMat = getStorefrontMaterial(storeVariant);
     const storeKey = `store:${storeVariant}`;
     const storeColor = pickColor(STORE_TINT_PALETTE, r('storecolor'));
@@ -2034,38 +2382,110 @@ export function createStreetScene({ canvas } = {}) {
     const upperFloors = Math.max(1, Math.round((height - upperBottom) / floorHeight));
     const fullFloors = Math.max(1, Math.round((height - Math.max(0.02, minHeight)) / floorHeight));
 
-    // Roof silhouette variety.
+    // Roof silhouette variety, honoring explicit building.roofShape tags.
     const roofR = r('rooftype');
-    const roofFrame = footprintFrame(ring);
     let roofType = 'flat';
-    if (style === 'hanok') roofType = 'gable';
-    else if (style === 'church') roofType = roofR < 0.72 ? 'gable' : 'flat';
-    else if (style === 'house') roofType = height <= 11.5 && roofR < 0.62 ? 'gable' : 'flat';
-    else if (style === 'commercial' && height <= 5.4 && r('lowroof') < 0.4) roofType = 'gable';
-    else if (style === 'industrial' && roofR < 0.55) roofType = 'sawtooth';
-    // Gable/sawtooth prisms use the oriented bounding rectangle; fall back to
-    // a flat roof when the footprint is concave or does not fill that rectangle.
-    if ((roofType === 'gable' || roofType === 'sawtooth') &&
-        !roofFootprintFits(ring, roofFrame, 0.12)) {
-      roofType = 'flat';
+    if (explicitRoofShape) {
+      roofType = explicitRoofShape;
+    } else if (style === 'hanok') {
+      roofType = 'gable';
+    } else if (style === 'church') {
+      roofType = roofR < 0.72 ? 'gable' : 'flat';
+    } else if (style === 'house') {
+      if (height <= 11.5) roofType = roofR < 0.44 ? 'gable' : roofR < 0.66 ? 'hip' : 'flat';
+    } else if (style === 'commercial' && height <= 5.6) {
+      roofType = roofR < 0.3 ? 'gable' : roofR < 0.46 ? 'hip' : 'flat';
+    } else if (style === 'apartment' && height <= 16 && roofR < 0.22) {
+      roofType = 'hip';
+    } else if (style === 'industrial' && roofR < 0.55) {
+      roofType = 'sawtooth';
     }
 
     let parapetH = 0.25 + r('parapet') * 0.4;
-    if (roofType === 'gable') parapetH = 0.1 + r('parapet') * 0.12;
-    else if (style === 'house') parapetH = 0.15 + r('parapet') * 0.25;
+    if (roofType === 'gable' || roofType === 'hip' || roofType === 'shed') {
+      parapetH = 0.1 + r('parapet') * 0.12;
+    } else if (style === 'house') parapetH = 0.15 + r('parapet') * 0.25;
     else if (style === 'office') parapetH = 0.45 + r('parapet') * 0.45;
     else if (style === 'commercial') parapetH = 0.3 + r('parapet') * 0.45;
     else if (style === 'industrial') parapetH = 0.2 + r('parapet') * 0.25;
     const trimMat = getTrimMaterial();
 
-    const labelCell = context.labelCellByBuilding ? context.labelCellByBuilding.get(buildingIdx) : undefined;
+    const labelSig = context.labelByBuilding ? context.labelByBuilding.get(buildingIdx) : undefined;
+    const labelEntry = labelSig && context.labelAtlases
+      ? context.labelAtlases[labelSig.batch]
+      : null;
+    const labelUsable = labelSig && labelEntry && labelEntry.atlas ? labelSig : null;
+    const labelCell = labelUsable
+      ? atlasCellUv(labelEntry.atlas, labelEntry.atlas.cols, labelEntry.atlas.rows, labelUsable.cell)
+      : null;
     const signHMat = getSignMaterial('horizontal');
     const signVMat = getSignMaterial('vertical');
     const signageRegion = context.hongdae || context.myeongdong;
-    const signDensity = signageRegion ? 0.94 : 0.78;
-    const secondSignChance = signageRegion ? 0.62 : 0.28;
-    const verticalSignChance = signageRegion ? 0.48 : 0.14;
-    let labelSignPlaced = false;
+    const signDensityBase = signageRegion ? 0.94 : 0.78;
+    const secondSignBase = signageRegion ? 0.62 : 0.28;
+    const verticalSignBase = signageRegion ? 0.48 : 0.14;
+
+    // Edge frames: outward normals + street-facing scores for sign placement.
+    const baseFrames = [];
+    for (let iEdge = 0; iEdge < ring.length; iEdge++) {
+      const a = ring[iEdge];
+      const b = ring[(iEdge + 1) % ring.length];
+      const fr = edgeFrame(a, b, ring);
+      if (!fr || fr.len < 0.3) continue;
+      let gap = Infinity;
+      if (context.nearestRoadGap) {
+        gap = context.nearestRoadGap(
+          fr.midE + fr.ne * 1.8, fr.midN + fr.nn * 1.8, false,
+        );
+      }
+      baseFrames.push({ ...fr, iEdge, gap });
+    }
+    let minEdgeGap = Infinity;
+    for (const fr of baseFrames) if (Number.isFinite(fr.gap) && fr.gap < minEdgeGap) minEdgeGap = fr.gap;
+    for (const fr of baseFrames) {
+      fr.facing = Number.isFinite(fr.gap) && (fr.gap <= 9.5 || fr.gap <= minEdgeGap + 0.75);
+    }
+    const baseFrameByEdge = new Map();
+    for (const fr of baseFrames) baseFrameByEdge.set(fr.iEdge, fr);
+    const streetFrames = baseFrames.filter((fr) => fr.facing);
+    const rankedFrames = (streetFrames.length ? streetFrames : baseFrames.slice())
+      .sort((a, b) => (a.gap ?? 0) - (b.gap ?? 0));
+    const labelEdgeSet = new Set(rankedFrames.slice(0, 2).map((fr) => fr.iEdge));
+    if (!labelEdgeSet.size && baseFrames.length) labelEdgeSet.add(baseFrames[0].iEdge);
+    const primaryLabelEdge = rankedFrames.length ? rankedFrames[0].iEdge : (baseFrames[0]?.iEdge ?? -1);
+
+    // Optional upper-floor setback for taller flat-roofed buildings on convex
+    // footprints. The upper wall + roof use a slightly inset ring, leaving a
+    // narrow ledge / terrace at the setback height.
+    let topRing = ring;
+    let setbackY = 0;
+    if (roofType === 'flat' && (style === 'office' || style === 'commercial' || style === 'apartment') &&
+        height > upperBottom + floorHeight * 1.9 + 1.2 && r('setback') < 0.4) {
+      const insetAmt = 0.4 + r('setbacki') * 0.65;
+      const insetRing = insetConvexRing(ring, insetAmt);
+      if (insetRing && ringArea(insetRing) > area * 0.5) {
+        const lowerFloors = 1 + Math.floor(r('setbackf') * 2);
+        const candidateY = upperBottom + lowerFloors * floorHeight;
+        if (candidateY > upperBottom + 0.9 && candidateY < height - floorHeight * 1.05) {
+          topRing = insetRing;
+          setbackY = candidateY;
+        }
+      }
+    }
+    const topArea = topRing === ring ? area : ringArea(topRing);
+    const topFlipEdges = signedAreaXZ(topRing) > 0;
+    const roofFrame = footprintFrame(topRing);
+    const canPrismRoof = (roofType === 'gable' || roofType === 'hip' ||
+      roofType === 'shed' || roofType === 'sawtooth');
+    if (canPrismRoof) {
+      if (!roofFootprintFits(topRing, roofFrame, 0.12)) {
+        roofType = 'flat';
+      } else if (roofType === 'shed' && (roofFrame.maxV - roofFrame.minV) < 2.2) {
+        roofType = 'flat';
+      }
+    }
+
+    let labelHorizontalPlaced = 0;
 
     for (let iEdge = 0; iEdge < ring.length; iEdge++) {
       const a = ring[iEdge];
@@ -2078,6 +2498,15 @@ export function createStreetScene({ canvas } = {}) {
       const edgeLen = Math.hypot(bx - ax, bz - az);
       if (edgeLen < 0.3) continue;
 
+      const frame = baseFrameByEdge.get(iEdge) || null;
+      const facing = frame ? frame.facing : false;
+      const rotY = frame ? Math.atan2(frame.dn, frame.de) : 0;
+      const edgeSignDensity = facing ? signDensityBase : signDensityBase * 0.42;
+      const edgeSecondChance = facing ? secondSignBase : secondSignBase * 0.4;
+      const edgeVerticalChance = facing ? verticalSignBase : verticalSignBase * 0.32;
+      const isLabelEdge = labelUsable && labelEdgeSet.has(iEdge) && labelHorizontalPlaced < 2;
+      const lowerTop = setbackY > 0 ? setbackY : height;
+
       let bays = 1;
       if (bandTop > 0) {
         bays = Math.max(1, Math.round(edgeLen / shopWidth));
@@ -2089,36 +2518,63 @@ export function createStreetScene({ canvas } = {}) {
           0, 1,
           flipEdges, storeColor, null,
         );
-        if (hasUpper) {
+        if (lowerTop > bandTop + 0.05) {
+          const lowerUpperFloors = Math.max(1, Math.round((lowerTop - bandTop) / floorHeight));
           pushWallQuad(
             wallGroups, wallKey, wallMat,
             ax, az, bx, bz,
-            bandTop, height,
+            bandTop, lowerTop,
             0, Math.max(1, Math.round(edgeLen / bayWidth)),
-            0, upperFloors,
+            0, lowerUpperFloors,
             flipEdges, bodyColor, wallAtlas,
           );
         }
       } else {
+        const baseY = Math.max(0.02, minHeight);
+        if (lowerTop > baseY + 0.05) {
+          const lowerFloors = Math.max(1, Math.round((lowerTop - baseY) / floorHeight));
+          pushWallQuad(
+            wallGroups, wallKey, wallMat,
+            ax, az, bx, bz,
+            baseY, lowerTop,
+            0, Math.max(1, Math.round(edgeLen / bayWidth)),
+            0, lowerFloors,
+            flipEdges, bodyColor, wallAtlas,
+          );
+        }
+      }
+
+      // Top cornice / parapet trim band (stepped buildings add it on topRing).
+      if (setbackY === 0) {
         pushWallQuad(
-          wallGroups, wallKey, wallMat,
+          trimGroups, 'trim', trimMat,
           ax, az, bx, bz,
-          Math.max(0.02, minHeight), height,
-          0, Math.max(1, Math.round(edgeLen / bayWidth)),
-          0, fullFloors,
-          flipEdges, bodyColor, wallAtlas,
+          height, height + parapetH,
+          0, Math.max(1, edgeLen / 2.4),
+          0, Math.max(0.12, parapetH / 2.0),
+          flipEdges, trimColor, null,
+        );
+      } else if (bandTop > 0 || lowerTop > Math.max(0.02, minHeight) + 0.3) {
+        // Thin coping lip on the lower roof edge at the setback.
+        pushWallQuad(
+          trimGroups, 'trim', trimMat,
+          ax, az, bx, bz,
+          lowerTop, lowerTop + 0.18,
+          0, Math.max(1, edgeLen / 2.4),
+          0, 0.1,
+          flipEdges, trimColor, null,
         );
       }
 
-      // Cornice / parapet trim band.
-      pushWallQuad(
-        trimGroups, 'trim', trimMat,
-        ax, az, bx, bz,
-        height, height + parapetH,
-        0, Math.max(1, edgeLen / 2.4),
-        0, Math.max(0.12, parapetH / 2.0),
-        flipEdges, trimColor, null,
-      );
+      // Protruding string-course / cornice above the shopfront band.
+      if (bandTop > 0 && facing && edgeLen > 1.5 && r(`cor${iEdge}`) < 0.48) {
+        const cE = frame.midE + frame.ne * 0.03;
+        const cN = frame.midN + frame.nn * 0.03;
+        const course = makeBoxRotated(
+          cE, cN, bandTop + 0.07, Math.max(0.5, edgeLen - 0.18), 0.16, 0.24, rotY,
+        );
+        pushColored(trimGroups, 'trim', trimMat, course, trimColor);
+      }
 
       if (bandTop > 0) {
         // First-floor Korean shop signboards (one per shop bay). Atlas cells are
@@ -2128,25 +2584,23 @@ export function createStreetScene({ canvas } = {}) {
         const signH = clamp(bandTop * (0.26 + r(`sh${iEdge}`) * 0.06), 0.78, 1.25);
         const signTop = bandTop - 0.17;
         for (let k = 0; k < bays; k++) {
+          const useLabel = isLabelEdge && k === 0;
           const skipRoll = r(`sg${iEdge}:${k}`);
-          const useLabel = !labelSignPlaced && k === 0 && labelCell !== undefined && context.labelAtlas && worldLabelMaterial;
-          if (!useLabel && skipRoll > signDensity) continue;
+          if (!useLabel && skipRoll > edgeSignDensity) continue;
           const margin = bayLen * 0.06;
           const fitW = Math.max(0.2, bayLen - 2 * margin);
           const hFit = Math.min(signH, fitW / 2, Math.max(0.1, signTop - 0.42));
+          if (hFit < 0.24) continue;
           const signW = hFit * 2;
           const wOff = (bayLen - signW) / 2;
           const t0 = (k * bayLen + wOff) / edgeLen;
           const t1 = (k * bayLen + wOff + signW) / edgeLen;
           const signBottom = signTop - hFit;
           if (useLabel) {
-            labelSignPlaced = true;
-            const cell = atlasCellUv(
-              context.labelAtlas, context.labelAtlas.cols, context.labelAtlas.rows, labelCell,
-            );
+            labelHorizontalPlaced++;
             pushSignQuad(
-              signGroups, 'sign:label', worldLabelMaterial,
-              ax, az, bx, bz, t0, t1, signBottom, signTop, cell, flipEdges,
+              signGroups, `sign:label:${labelUsable.batch}`, labelEntry.material,
+              ax, az, bx, bz, t0, t1, signBottom, signTop, labelCell, flipEdges,
             );
           } else {
             const atlas = textures.signs.horizontal;
@@ -2162,7 +2616,7 @@ export function createStreetScene({ canvas } = {}) {
 
         // Second-floor sign strips on commercial buildings.
         if (hasUpper && height - bandTop >= 2.6 && (style === 'commercial' || style === 'office') &&
-            r(`s2${iEdge}`) < secondSignChance) {
+            r(`s2${iEdge}`) < edgeSecondChance) {
           const segs = Math.max(1, Math.round(edgeLen / 3.7));
           const segLen = edgeLen / segs;
           const margin = segLen * 0.05;
@@ -2191,46 +2645,207 @@ export function createStreetScene({ canvas } = {}) {
             }
           }
         }
-
-        // Vertical protruding signs.
-        if ((style === 'commercial' || style === 'office') && edgeLen > 3.0 && height > bandTop + 2.1 &&
-            r(`vs${iEdge}`) < verticalSignChance) {
-          const s = r(`vsp${iEdge}`) < 0.5 ? 0.12 : 0.88;
-          let eax = ax, eaz = az, ebx = bx, ebz = bz;
-          if (flipEdges) {
-            const tx = eax; eax = ebx; ebx = tx;
-            const tz = eaz; eaz = ebz; ebz = tz;
-          }
-          const ex = ebx - eax;
-          const ez = ebz - eaz;
-          const el = Math.hypot(ex, ez) || 1;
-          const nx = -ez / el;
-          const nz = ex / el;
-          const mE = eax + ex * s;
-          const mN = -(eaz + ez * s);
-          const outE = nx;
-          const outN = -nz;
-          const vy0 = bandTop + 0.95 + r(`vsy${iEdge}`) * 1.25;
-          const vh = clamp(1.7 + r(`vsh${iEdge}`) * 0.8, 1.6, 2.6);
-          const vy1 = Math.min(height - 0.2, vy0 + vh);
-          const signHgt = vy1 - vy0;
-          if (signHgt > 1.2) {
-            const atlas = textures.signs.vertical;
-            const total = atlas.cols * atlas.rows;
-            const idx = Math.floor(r(`vsc${iEdge}`) * total) % total;
-            const cell = atlasCellUv(atlas, atlas.cols, atlas.rows, idx);
-            // Vertical cells are 1:2 (w:h); match the world aspect.
-            const protrude = signHgt / 2;
-            const geom = makeVerticalSignGeometry(
-              mE, mN, outE, outN, vy0, vy1, cell, protrude,
+      } else if (isLabelEdge) {
+        // No storefront band: mount the real-name signboard on the wall.
+        const availW = edgeLen - 0.9;
+        if (availW > 0.8) {
+          const baseY = Math.max(0.02, minHeight);
+          const hSign = Math.min(1.05, Math.max(0.42, availW / 2), (height - baseY) * 0.42);
+          const wSign = hSign * 2;
+          let y0 = Math.min(Math.max(baseY + 1.9, 2.2), height - hSign - 0.25);
+          if (y0 > baseY + 0.25 && y0 + hSign < height && wSign <= edgeLen - 0.3) {
+            const t0 = (edgeLen - wSign) / 2 / edgeLen;
+            const t1 = t0 + wSign / edgeLen;
+            labelHorizontalPlaced++;
+            pushSignQuad(
+              signGroups, `sign:label:${labelUsable.batch}`, labelEntry.material,
+              ax, az, bx, bz, t0, t1, y0, y0 + hSign, labelCell, flipEdges, 0.075,
             );
-            pushPlainGeometry(signGroups, 'sign:v', signVMat, geom);
           }
+        }
+      }
+
+      // Projecting / vertical signs. Real-name buildings use the label atlas
+      // on a projecting blade sign so the name is readable down the street.
+      let labelProjectingUsed = false;
+      if (labelUsable && isLabelEdge && frame && edgeLen > 2.0) {
+        const baseSignY = bandTop > 0 ? bandTop : Math.max(0.02, minHeight);
+        const enoughHeight = height > baseSignY + 2.0;
+        const eligibleStyle = style === 'commercial' || style === 'office' ||
+          style === 'hotel' || style === 'retail' || bandTop > 0;
+        const wantForEdge = iEdge === primaryLabelEdge ||
+          r(`lvp${iEdge}`) < Math.max(0.45, verticalSignBase);
+        if (enoughHeight && eligibleStyle && wantForEdge) {
+          const s = r(`lvs${iEdge}`) < 0.5 ? 0.16 : 0.84;
+          const mE = a[0] + (b[0] - a[0]) * s;
+          const mN = a[1] + (b[1] - a[1]) * s;
+          const vy0 = Math.min(height - 1.05, baseSignY + 0.5 + r(`lvy${iEdge}`) * 0.65);
+          const vh = clamp(0.7 + r(`lvh${iEdge}`) * 0.22, 0.66, 0.94);
+          const maxSignTop = setbackY > 0 ? setbackY - 0.05 : height - 0.15;
+          const vy1 = Math.min(maxSignTop, vy0 + vh);
+          const signHgt = vy1 - vy0;
+          if (signHgt > 0.45) {
+            // Horizontal 2:1 label art on a projecting blade (aspect matches).
+            const protrude = Math.min(2.1, Math.max(1.0, signHgt * 2));
+            const geom = makeVerticalSignGeometry(
+              mE, mN, frame.ne, frame.nn, vy0, vy1, labelCell, protrude,
+            );
+            pushPlainGeometry(
+              signGroups, `sign:label-v:${labelUsable.batch}`, labelEntry.material, geom,
+            );
+            labelProjectingUsed = true;
+          }
+        }
+      }
+      if (!labelProjectingUsed && bandTop > 0 &&
+          (style === 'commercial' || style === 'office') && facing &&
+          edgeLen > 3.0 && height > bandTop + 2.1 &&
+          r(`vs${iEdge}`) < edgeVerticalChance && frame) {
+        const s = r(`vsp${iEdge}`) < 0.5 ? 0.12 : 0.88;
+        const mE = a[0] + (b[0] - a[0]) * s;
+        const mN = a[1] + (b[1] - a[1]) * s;
+        const vy0 = bandTop + 0.95 + r(`vsy${iEdge}`) * 1.25;
+        const vh = clamp(1.7 + r(`vsh${iEdge}`) * 0.8, 1.6, 2.6);
+        const verticalTop = setbackY > 0 ? Math.min(height - 0.2, setbackY - 0.05) : height - 0.2;
+        const vy1 = Math.min(verticalTop, vy0 + vh);
+        const signHgt = vy1 - vy0;
+        if (signHgt > 1.2) {
+          const atlas = textures.signs.vertical;
+          const total = atlas.cols * atlas.rows;
+          const idx = Math.floor(r(`vsc${iEdge}`) * total) % total;
+          const cell = atlasCellUv(atlas, atlas.cols, atlas.rows, idx);
+          const protrude = signHgt / 2;
+          const geom = makeVerticalSignGeometry(
+            mE, mN, frame.ne, frame.nn, vy0, vy1, cell, protrude,
+          );
+          pushPlainGeometry(signGroups, 'sign:v', signVMat, geom);
+        }
+      }
+
+      if (!frame || edgeLen < 1.2) continue;
+
+      // Fabric awnings over shopfronts.
+      if (bandTop > 0 && facing && height > bandTop + 0.5 && edgeLen > 2.0 &&
+          r(`aw${iEdge}`) < 0.38) {
+        const awW = Math.min(edgeLen * 0.56, 3.6);
+        if (awW > 1.4) {
+          const cE = frame.midE + frame.ne * 0.45;
+          const cN = frame.midN + frame.nn * 0.45;
+          const box = makeBoxRotated(cE, cN, bandTop + 0.09, awW, 0.08, 0.9, rotY);
+          pushColored(
+            propGroups, 'prop:paint', getPaintMaterial(), box,
+            pickColor(AWNING_PALETTE, r(`awc${iEdge}`)),
+          );
+        }
+      }
+
+      // Apartment / commercial balconies on a few upper floors.
+      if (facing && setbackY === 0 && height > upperBottom + floorHeight * 1.6) {
+        const styleBalcony = style === 'apartment' ? 0.62
+          : style === 'house' ? 0.3
+            : style === 'commercial' ? 0.22
+              : style === 'office' ? 0.12 : 0;
+        if (styleBalcony > 0 && r(`bal${iEdge}`) < styleBalcony) {
+          const floorsAbove = Math.floor((height - upperBottom) / floorHeight);
+          if (floorsAbove >= 2) {
+            const count = 1 + (r(`baln${iEdge}`) < 0.32 ? 1 : 0);
+            for (let k = 0; k < count; k++) {
+              const floorIdx = 1 + Math.floor(r(`balf${iEdge}:${k}`) * (floorsAbove - 1));
+              const slabY = upperBottom + floorIdx * floorHeight;
+              if (slabY + 1.05 > height - 0.25) continue;
+              const balW = Math.min(
+                edgeLen - 0.45,
+                clamp(edgeLen * (0.28 + r(`balw${iEdge}:${k}`) * 0.18), 1.5, 3.4),
+              );
+              if (balW < 1.1) continue;
+              const along = (r(`balp${iEdge}:${k}`) - 0.5) * Math.max(0, edgeLen - balW - 0.4);
+              const cE = frame.midE + frame.de * along + frame.ne * 0.44;
+              const cN = frame.midN + frame.dn * along + frame.nn * 0.44;
+              const balColor = pickColor(BALCONY_PALETTE, r(`balc${iEdge}:${k}`));
+              const slab = makeBoxRotated(cE, cN, slabY, balW, 0.12, 0.84, rotY);
+              pushColored(trimGroups, 'trim', trimMat, slab, balColor);
+              const railE = cE + frame.ne * 0.38;
+              const railN = cN + frame.nn * 0.38;
+              const rail = makeBoxRotated(railE, railN, slabY + 0.5, balW, 0.86, 0.09, rotY);
+              pushColored(trimGroups, 'trim', trimMat, rail, balColor);
+            }
+          }
+        }
+      }
+
+      // Wall-mounted AC condenser units.
+      if (style !== 'hanok' && height > upperBottom + 1.3 &&
+          r(`wac${iEdge}`) < (facing ? 0.5 : 0.16)) {
+        const nAc = 1 + (r(`wacn${iEdge}`) < 0.28 ? 1 : 0);
+        for (let k = 0; k < nAc; k++) {
+          const wallTop = setbackY > 0 ? setbackY : height;
+          const y = upperBottom + 1.0 +
+            r(`wacy${iEdge}:${k}`) * Math.max(0.4, wallTop - upperBottom - 1.6);
+          if (y > wallTop - 0.4) continue;
+          const t = 0.16 + r(`wact${iEdge}:${k}`) * 0.68;
+          const cE = a[0] + (b[0] - a[0]) * t + frame.ne * 0.17;
+          const cN = a[1] + (b[1] - a[1]) * t + frame.nn * 0.17;
+          const box = makeBoxRotated(cE, cN, y, 0.82, 0.54, 0.34, rotY);
+          pushColored(
+            propGroups, 'prop:metal', getMetalMaterial(), box,
+            pickColor(AC_PALETTE, r(`wacc${iEdge}:${k}`)),
+          );
         }
       }
     }
 
-    // Roof geometry.
+    // Upper floors + parapet on the inset ring when the building steps back.
+    if (setbackY > 0 && topRing !== ring) {
+      for (let iEdge = 0; iEdge < topRing.length; iEdge++) {
+        const a = topRing[iEdge];
+        const b = topRing[(iEdge + 1) % topRing.length];
+        const ax = a[0];
+        const az = -a[1];
+        const bx = b[0];
+        const bz = -b[1];
+        const edgeLen = Math.hypot(bx - ax, bz - az);
+        if (edgeLen < 0.3) continue;
+        const segH = height - setbackY;
+        if (segH <= 0.05) continue;
+        pushWallQuad(
+          wallGroups, wallKey, wallMat,
+          ax, az, bx, bz,
+          setbackY, height,
+          0, Math.max(1, Math.round(edgeLen / bayWidth)),
+          0, Math.max(1, Math.round(segH / floorHeight)),
+          topFlipEdges, bodyColor, wallAtlas,
+        );
+        pushWallQuad(
+          trimGroups, 'trim', trimMat,
+          ax, az, bx, bz,
+          height, height + parapetH,
+          0, Math.max(1, edgeLen / 2.4),
+          0, Math.max(0.12, parapetH / 2.0),
+          topFlipEdges, trimColor, null,
+        );
+      }
+      // Exposed terrace deck between the outer lower ring and upper ring.
+      try {
+        const shape = new THREE.Shape();
+        shape.moveTo(ring[0][0], ring[0][1]);
+        for (let i = 1; i < ring.length; i++) shape.lineTo(ring[i][0], ring[i][1]);
+        shape.closePath();
+        const hole = new THREE.Path();
+        hole.moveTo(topRing[0][0], topRing[0][1]);
+        for (let i = topRing.length - 1; i >= 1; i--) hole.lineTo(topRing[i][0], topRing[i][1]);
+        hole.closePath();
+        shape.holes.push(hole);
+        const deck = new THREE.ShapeGeometry(shape, 1);
+        deck.rotateX(-Math.PI / 2);
+        deck.translate(0, setbackY + 0.02, 0);
+        scaleUv(deck, 1 / 3.2, 1 / 3.2);
+        pushColored(roofGroups, 'roof:roof_flat', getRoofMaterial('roof_flat'), deck, roofFlatColor);
+      } catch {
+        // Skip deck triangulation failures.
+      }
+    }
+
+    // Roof geometry (uses the (possibly inset) top ring).
     if (roofType === 'gable') {
       const span = roofFrame.maxV - roofFrame.minV;
       const overhang = style === 'hanok' ? 0.55 + r('ov') * 0.25 : style === 'church' ? 0.3 : 0.32 + r('ov') * 0.18;
@@ -2239,18 +2854,31 @@ export function createStreetScene({ canvas } = {}) {
         : style === 'hanok'
           ? clamp(span * 0.32, 1.0, 2.6)
           : clamp(span * 0.28, 0.7, 2.2);
-      const geom = makeGableRoofGeometry(ring, height + 0.02, overhang, rise);
+      const geom = makeGableRoofGeometry(topRing, height + 0.02, overhang, rise);
       pushColored(roofGroups, 'roof:roof_tile', getRoofMaterial('roof_tile'), geom, roofTileColor);
+    } else if (roofType === 'hip') {
+      const spanV = roofFrame.maxV - roofFrame.minV;
+      const spanU = roofFrame.maxU - roofFrame.minU;
+      const span = Math.min(spanU, spanV);
+      const overhang = 0.3 + r('ov') * 0.2;
+      const rise = clamp(span * (0.28 + r('hipr') * 0.14), 0.85, 3.0);
+      const geom = makeHipRoofGeometry(topRing, height + 0.02, overhang, rise);
+      pushColored(roofGroups, 'roof:roof_tile', getRoofMaterial('roof_tile'), geom, roofTileColor);
+    } else if (roofType === 'shed') {
+      const spanV = roofFrame.maxV - roofFrame.minV;
+      const rise = clamp(spanV * 0.2, 0.55, 1.9);
+      const geom = makeShedRoofGeometry(topRing, height + 0.03, 0.24, rise);
+      pushColored(roofGroups, 'roof:roof_flat', getRoofMaterial('roof_flat'), geom, roofFlatColor);
     } else if (roofType === 'sawtooth') {
       const geom = makeSawtoothRoofGeometry(
-        ring, height + 0.04, 2 + Math.floor(r('teeth') * 3), 0.9 + r('sawr') * 0.7,
+        topRing, height + 0.04, 2 + Math.floor(r('teeth') * 3), 0.9 + r('sawr') * 0.7,
       );
       pushColored(roofGroups, 'roof:roof_flat', getRoofMaterial('roof_flat'), geom, roofFlatColor);
     } else {
       try {
         const shape = new THREE.Shape();
-        shape.moveTo(ring[0][0], ring[0][1]);
-        for (let i = 1; i < ring.length; i++) shape.lineTo(ring[i][0], ring[i][1]);
+        shape.moveTo(topRing[0][0], topRing[0][1]);
+        for (let i = 1; i < topRing.length; i++) shape.lineTo(topRing[i][0], topRing[i][1]);
         shape.closePath();
         const cap = new THREE.ShapeGeometry(shape, 1);
         cap.rotateX(-Math.PI / 2);
@@ -2267,10 +2895,16 @@ export function createStreetScene({ canvas } = {}) {
     }
 
     // Rooftop props on flat roofs (water tanks, condensers, stair penthouses, vents).
-    if (roofType === 'flat' && area >= 40) {
+    if (roofType === 'flat' && topArea >= 40) {
       const propMetal = getMetalMaterial();
       const propConcrete = getPropConcreteMaterial();
       const propTop = height + 0.14;
+      let topCx = cxN, topCy = cyN;
+      if (topRing !== ring) {
+        topCx = 0; topCy = 0;
+        for (const p of topRing) { topCx += p[0]; topCy += p[1]; }
+        topCx /= topRing.length; topCy /= topRing.length;
+      }
       const fitsRect = (e, n, bw, bd) => {
         const hw = bw / 2;
         const hd = bd / 2;
@@ -2280,18 +2914,18 @@ export function createStreetScene({ canvas } = {}) {
           [e - hw, n], [e + hw, n], [e, n - hd], [e, n + hd],
         ];
         for (const [pe, pn] of pts) {
-          if (!pointInPolygon(pe, pn, ring)) return false;
+          if (!pointInPolygon(pe, pn, topRing)) return false;
         }
         return true;
       };
       const placeRect = (bw, bd, salt) => {
-        if (fitsRect(cxN, cyN, bw, bd)) return { e: cxN, n: cyN, bw, bd };
-        const maxR = 0.27 * Math.sqrt(area);
+        if (fitsRect(topCx, topCy, bw, bd)) return { e: topCx, n: topCy, bw, bd };
+        const maxR = 0.27 * Math.sqrt(topArea);
         for (let t = 0; t < 8; t++) {
           const ang = r(`${salt}:a${t}`) * Math.PI * 2;
           const rad = Math.sqrt(r(`${salt}:r${t}`)) * maxR;
-          const e = cxN + Math.cos(ang) * rad;
-          const n = cyN + Math.sin(ang) * rad;
+          const e = topCx + Math.cos(ang) * rad;
+          const n = topCy + Math.sin(ang) * rad;
           for (const s of [1, 0.62, 0.4]) {
             if (fitsRect(e, n, bw * s, bd * s)) return { e, n, bw: bw * s, bd: bd * s };
           }
@@ -2299,7 +2933,7 @@ export function createStreetScene({ canvas } = {}) {
         return null;
       };
 
-      if (area >= 120 && height >= 7 && r('pent') < 0.52) {
+      if (topArea >= 120 && height >= 7 && r('pent') < 0.52) {
         const spot = placeRect(1.8 + r('pw') * 1.2, 1.5 + r('pd') * 1.0, 'pent');
         if (spot) {
           const ph = 2.1 + r('ph') * 0.8;
@@ -2318,8 +2952,8 @@ export function createStreetScene({ canvas } = {}) {
           pushColored(propGroups, 'prop:metal', propMetal, cyl, pickColor(TANK_PALETTE, r('tc')));
         }
       }
-      if (area >= 70) {
-        const count = clamp(Math.round(area / 130 + r('acn') * 1.2), 1, 4);
+      if (topArea >= 70) {
+        const count = clamp(Math.round(topArea / 130 + r('acn') * 1.2), 1, 4);
         for (let k = 0; k < count; k++) {
           const bw = 0.85 + r(`acw${k}`) * 0.55;
           const bd = 0.6 + r(`acd${k}`) * 0.4;
@@ -2341,6 +2975,11 @@ export function createStreetScene({ canvas } = {}) {
         }
       }
     }
+
+    if (!context.placedFacades) context.placedFacades = [];
+    context.placedFacades.push({
+      e: cxN, n: cyN, style, cellVariant, colorHex: bodyColor.getHex(), storeVariant,
+    });
   }
 
   function setWorld(world) {
@@ -2360,13 +2999,29 @@ export function createStreetScene({ canvas } = {}) {
         const pts = cleanPolyline(road?.points);
         if (!pts) continue;
         const type = String(road?.type || '').toLowerCase();
-        const rawWidth = Number(road?.width);
-        let width = Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : 6;
         const ped = PEDESTRIAN_ROADS.has(type);
-        if (ped) width = clamp(width, 2.5, 9);
-        else width = clamp(width, 4.5, 24);
+        const rawWidth = Number(road?.width);
+        let width = Number.isFinite(rawWidth) && rawWidth > 0
+          ? rawWidth
+          : (ROAD_DEFAULT_WIDTHS[type] ?? 6);
+        if (ped) width = clamp(width, 1.8, 12);
+        else width = clamp(width, 2.8, 32);
+        const rawLanes = Number(road?.lanes);
+        let lanes = Number.isFinite(rawLanes) && rawLanes >= 1
+          ? clamp(Math.round(rawLanes), 1, 10)
+          : clamp(Math.floor(width / 3.5), 1, 8);
+        if (ped) lanes = 0;
         const matKey = ROAD_MATERIAL[type] || 'minor';
-        const info = { road, id: road?.id, pts, type, width, half: width / 2, ped, matKey };
+        const sidewalkSides = parseSidewalkSides(road);
+        // Realistic sidewalk widths: 2.2–3.2m (wider on major roads).
+        const swSeed = hash01(`${road?.id ?? ''}:${type}:sw`);
+        const sidewalkWidth = matKey === 'major'
+          ? 2.55 + swSeed * 0.65
+          : 2.2 + swSeed * 0.9;
+        const info = {
+          road, id: road?.id, pts, type, width, half: width / 2, ped, matKey,
+          lanes, sidewalkSides, sidewalkWidth,
+        };
         roadInfos.push(info);
         if (!ped && width >= 6.4 && (matKey === 'major' || matKey === 'secondary')) {
           for (let i = 0; i < pts.length - 1; i++) {
@@ -2438,6 +3093,26 @@ export function createStreetScene({ canvas } = {}) {
       }
       return false;
     };
+    // Distance from a point to the nearest road edge (negative inside a road).
+    const nearestRoadGap = (e, n, includePed = false) => {
+      const gx = Math.floor(e / roadGridCell);
+      const gy = Math.floor(n / roadGridCell);
+      let best = Infinity;
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const arr = roadSegGrid.get(`${gx + dx}:${gy + dy}`);
+          if (!arr) continue;
+          for (let i = 0; i < arr.length; i++) {
+            const seg = arr[i];
+            if (!includePed && seg.ped) continue;
+            const d = pointToSegment(e, n, seg.ax, seg.ay, seg.bx, seg.by).dist - seg.half;
+            if (d < best) best = d;
+          }
+        }
+      }
+      return best;
+    };
+    context.nearestRoadGap = nearestRoadGap;
 
     // Building footprints.
     const entries = [];
@@ -2456,28 +3131,39 @@ export function createStreetScene({ canvas } = {}) {
           if (p[1] < minN) minN = p[1];
           if (p[1] > maxN) maxN = p[1];
         }
-        entries.push({
+        const en = {
           index: i, building, ring, area,
           cx: cx / ring.length, cy: cy / ring.length,
           minE, maxE, minN, maxN,
-        });
+        };
+        en.classified = classifyBuilding(building, ring, context, 0, en.cx, en.cy);
+        entries.push(en);
       } catch {
         // skip malformed footprint
       }
     }
 
-    // Assign OSM named POIs to matching buildings for real Korean shop signs.
+    // Collect real names: building.name tags plus OSM POI labels matched to
+    // their containing/adjacent building. Prioritise commercial buildings and
+    // names close to the camera start / road routes when there are too many.
     const labelByBuilding = new Map();
     context.labelByBuilding = labelByBuilding;
     context.labelCellByBuilding = labelByBuilding;
-    context.labelAtlas = null;
+    const labelCandidates = [];
+    for (let ei = 0; ei < entries.length; ei++) {
+      const en = entries[ei];
+      let bname = en.building?.name;
+      if (Array.isArray(bname)) bname = bname[0];
+      bname = String(bname ?? '').replace(/\s+/g, ' ').trim();
+      if (bname && bname.length <= 30) {
+        labelCandidates.push({ ei, name: bname, kind: '', source: 'building' });
+      }
+    }
     if (world.labels?.length && entries.length) {
-      const assignments = [];
-      const usedEntries = new Set();
       for (const label of world.labels) {
         try {
-          const name = String(label?.name || '').trim();
-          if (!name || name.length > 26) continue;
+          const name = String(label?.name || '').replace(/\s+/g, ' ').trim();
+          if (!name || name.length > 30) continue;
           const kind = String(label?.kind || '').toLowerCase();
           if (ADMIN_LABEL_KINDS.has(kind)) continue;
           const lx = Number(label?.x);
@@ -2503,46 +3189,85 @@ export function createStreetScene({ canvas } = {}) {
             }
           }
           const ei = insideBest >= 0 ? insideBest : nearBest;
-          if (ei < 0 || usedEntries.has(ei)) continue;
-          usedEntries.add(ei);
-          assignments.push({ ei, name });
+          if (ei < 0) continue;
+          labelCandidates.push({ ei, name, kind, source: 'label', lx, ly });
         } catch {
           // skip malformed label
         }
       }
-      if (assignments.length) {
-        const texts = [];
-        const textIndex = new Map();
-        for (const a of assignments) {
-          if (!textIndex.has(a.name)) {
-            if (texts.length >= 32) continue;
-            textIndex.set(a.name, texts.length);
-            texts.push(a.name);
-          }
+    }
+    if (labelCandidates.length) {
+      const commercialKind = /shop|restaurant|cafe|fast_food|bakery|bank|supermarket|convenience|department|mall|hotel|motel|office|company|pharmacy|clinic|dentist|doctors|hospital|cinema|theatre|bar|pub|fuel|store|hairdresser|beauty|fitness|gym|academy|kindergarten|estate|travel|agency|financial|real_estate/;
+      const scored = [];
+      for (const cand of labelCandidates) {
+        const en = entries[cand.ei];
+        const cls = en.classified;
+        if (!cls) continue;
+        let score = 0;
+        if (cls.style === 'commercial' || cls.style === 'office') score += 0.9;
+        else if (cls.style === 'apartment') score += 0.35;
+        else if (cls.style === 'house') score += 0.12;
+        else score += 0.2;
+        if (cand.source === 'building') score += 0.45;
+        if (cand.kind && commercialKind.test(cand.kind)) score += 0.28;
+        if (cand.kind === 'place_of_worship' || cand.kind === 'museum' || cand.kind === 'tourism') score += 0.1;
+        const px = cand.lx ?? en.cx;
+        const py = cand.ly ?? en.cy;
+        const dist = Math.hypot(px, py);
+        score += Math.max(0, 1 - dist / 280) * 1.1;
+        // Prefer names on buildings close to a road frontage.
+        const gap = nearestRoadGap(en.cx, en.cy, false);
+        if (Number.isFinite(gap)) score += Math.max(0, 1 - Math.abs(gap + 4) / 18) * 0.35;
+        if (cls.area < 90) score += 0.08;
+        scored.push({ ...cand, score });
+      }
+      scored.sort((a, b) => b.score - a.score);
+      const maxBatches = isMobile ? 2 : 3;
+      const maxUnique = maxBatches * 32;
+      const usedBuildings = new Set();
+      const texts = [];
+      const textIndex = new Map();
+      const assignments = [];
+      for (const cand of scored) {
+        if (usedBuildings.has(cand.ei)) continue;
+        let idx = textIndex.get(cand.name);
+        if (idx === undefined) {
+          if (texts.length >= maxUnique) continue;
+          idx = texts.length;
+          textIndex.set(cand.name, idx);
+          texts.push(cand.name);
         }
-        if (texts.length) {
-          const atlas = createLabelSignAtlas(renderer, texts);
-          if (atlas) {
-            context.labelAtlas = atlas;
-            worldLabelTexture = atlas.texture;
-            worldLabelMaterial = new THREE.MeshStandardMaterial({
-              map: atlas.texture,
-              roughness: 0.56,
-              metalness: 0.04,
-              emissive: 0xffffff,
-              emissiveMap: atlas.texture,
-              emissiveIntensity: 0.3,
-              envMapIntensity: 0.55,
-            });
-            applyEnvMapToMaterial(worldLabelMaterial);
-            for (const a of assignments) {
-              const idx = textIndex.get(a.name);
-              if (idx !== undefined && idx < atlas.count) labelByBuilding.set(a.ei, idx);
-            }
+        usedBuildings.add(cand.ei);
+        assignments.push({ ei: cand.ei, name: cand.name, idx });
+      }
+      if (assignments.length) {
+        const batches = Math.ceil(texts.length / 32);
+        for (let b = 0; b < batches; b++) {
+          const batchTexts = texts.slice(b * 32, b * 32 + 32);
+          const atlas = createLabelSignAtlas(renderer, batchTexts);
+          if (!atlas) continue;
+          const material = new THREE.MeshStandardMaterial({
+            map: atlas.texture,
+            roughness: 0.56,
+            metalness: 0.04,
+            emissive: 0xffffff,
+            emissiveMap: atlas.texture,
+            emissiveIntensity: 0.3,
+            envMapIntensity: 0.55,
+          });
+          applyEnvMapToMaterial(material);
+          labelAtlases.push({ atlas, material, texture: atlas.texture, key: `label:${b}` });
+        }
+        for (const a of assignments) {
+          const batch = Math.floor(a.idx / 32);
+          const cell = a.idx % 32;
+          if (batch < labelAtlases.length) {
+            labelByBuilding.set(a.ei, { batch, cell });
           }
         }
       }
     }
+    context.labelAtlases = labelAtlases;
 
     const wallGroups = new Map();
     const roofGroups = new Map();
@@ -2596,45 +3321,81 @@ export function createStreetScene({ canvas } = {}) {
           entry.geometries.push(geom);
           roadGroups.set(matKey, entry);
         }
-        // Raised sidewalk strips with vertical curb faces. Clip each side's
-        // curb/sidewalk run so it stops before intersecting roads, their
-        // sidewalks, and road ends instead of bridging across intersections.
-        for (const side of [-1, 1]) {
+        // Raised sidewalk strips with vertical curb faces. Widths are 2.2–3.2m
+        // and the OSM sidewalk tag controls which sides exist (both / left /
+        // right / no). Clip each side's curb/sidewalk run so it stops before
+        // intersecting roads, their sidewalks, and road ends.
+        const swWidth = info.sidewalkWidth || 2.5;
+        for (const side of info.sidewalkSides || [-1, 1]) {
           const edgeLine = offsetPolyline(pts, side * half);
           if (!edgeLine) continue;
-          const safeSidewalk = (e, n) => !nearRoad(e, n, ri, 1.7, false);
-          const runs = clipPolylineRuns(edgeLine, safeSidewalk, 1.5);
+          const safeSidewalk = (e, n) => !nearRoad(e, n, ri, swWidth + 0.3, false);
+          const runs = clipPolylineRuns(edgeLine, safeSidewalk, 1.8);
           for (const run of runs) {
-            const curb = buildCurbEdgeGeometry(run, 0.0, 0.14, side);
+            const curb = buildCurbEdgeGeometry(run, 0.0, 0.15, side);
             if (curb) sidewalkGeoms.push(curb);
-            const swLine = offsetPolyline(run, side * 0.75);
-            const sw = swLine ? buildRibbonGeometry(swLine, 0.75, 0.14, 0.58, 0.52) : null;
+            const swLine = offsetPolyline(run, side * swWidth / 2);
+            const sw = swLine
+              ? buildRibbonGeometry(swLine, swWidth / 2, 0.15, 0.62, 0.54)
+              : null;
             if (sw) sidewalkGeoms.push(sw);
           }
         }
-        // Lane markings (clipped near crossings so they stay crisp and never
-        // float across an intersecting road).
+        // Lane markings derived from road.lanes / road.width: yellow centre
+        // line (double solid on wider roads, dashed on narrower 2-lane roads),
+        // dashed white same-direction separators, and solid white edge lines.
+        // Narrow roads (or single-lane ways) get no painted markings.
         const laneY = surfaceY + 0.010;
-        if (width >= 6.4) {
+        const lanes = info.lanes || 0;
+        if (width >= 6.0 && lanes >= 2) {
           const safeLane = (e, n) => !nearRoad(e, n, ri, 1.0, false);
           const laneRuns = clipPolylineRuns(pts, safeLane, 2.0);
           const basePhase = hash01(id) * 4;
           const lanePts = cleanPolyline(pts);
+          const laneW = width / lanes;
+          const centerK = Math.floor(lanes / 2);
+          const centerOffset = -half + centerK * laneW;
+          const doubleYellow = (matKey === 'major' || matKey === 'secondary') && width >= 8.0;
           for (const run of laneRuns) {
-            // Keep the dash pattern continuous across clipped runs.
             const phase = basePhase + (lanePts ? polylineStartDistance(lanePts, run[0]) : 0);
-            const dash = buildDashedRibbon(run, 0.16, 2.6, 2.8, laneY, phase);
-            if (dash) laneYellowGeoms.push(dash);
+            if (Math.abs(centerOffset) <= half - 0.5) {
+              const centerRun = offsetPolyline(run, centerOffset);
+              if (centerRun) {
+                if (doubleYellow) {
+                  for (const off of [-0.11, 0.11]) {
+                    const line = offsetPolyline(centerRun, off);
+                    if (!line) continue;
+                    const g = buildRibbonGeometry(line, 0.05, laneY, 1, 1);
+                    if (g) laneYellowGeoms.push(g);
+                  }
+                } else {
+                  const dash = buildDashedRibbon(centerRun, 0.14, 2.6, 3.0, laneY, phase);
+                  if (dash) laneYellowGeoms.push(dash);
+                }
+              }
+            }
+            if (lanes >= 3 && width >= 7.0) {
+              for (let k = 1; k < lanes; k++) {
+                if (k === centerK) continue;
+                const off = -half + k * laneW;
+                if (Math.abs(off) > half - 0.65) continue;
+                if (Math.abs(off - centerOffset) < 0.5) continue;
+                const sepRun = offsetPolyline(run, off);
+                if (!sepRun) continue;
+                const dash = buildDashedRibbon(sepRun, 0.12, 2.2, 3.4, laneY, phase + k * 0.7);
+                if (dash) laneWhiteGeoms.push(dash);
+              }
+            }
           }
         }
-        if (width >= 10.5) {
+        if (width >= 6.4 && lanes >= 2) {
           for (const side of [-1, 1]) {
-            const edge = offsetPolyline(pts, side * (half - 0.55));
+            const edge = offsetPolyline(pts, side * (half - 0.45));
             if (!edge) continue;
             const safeEdge = (e, n) => !nearRoad(e, n, ri, 1.0, false);
             const edgeRuns = clipPolylineRuns(edge, safeEdge, 2.0);
             for (const run of edgeRuns) {
-              const line = buildRibbonGeometry(run, 0.065, laneY, 1, 1);
+              const line = buildRibbonGeometry(run, 0.06, laneY, 1, 1);
               if (line) laneWhiteGeoms.push(line);
             }
           }
@@ -2912,14 +3673,14 @@ export function createStreetScene({ canvas } = {}) {
           if (sm.dist < 6) continue;
           const side = j % 2 ? 1 : -1;
           const pE = sm.dn, pN = -sm.de;
-          const e = sm.e + pE * side * (half + 0.55);
-          const n = sm.n + pN * side * (half + 0.55);
+          const e = sm.e + pE * side * (half + 0.78);
+          const n = sm.n + pN * side * (half + 0.78);
           if (isOccupied(e, n) || nearRoad(e, n, ri, 0.45, true)) continue;
           addLamp(e, n, -side * pE, -side * pN);
           nLamps++;
           if (hash01(`${id}:bin:${j}`) > 0.78 && nBins < maxBins) {
-            const be = sm.e + pE * side * (half + 1.15);
-            const bn = sm.n + pN * side * (half + 1.15);
+            const be = sm.e + pE * side * (half + 1.5);
+            const bn = sm.n + pN * side * (half + 1.5);
             if (!isOccupied(be, bn) && !nearRoad(be, bn, ri, 0.45, true)) {
               addBin(be, bn, j);
               nBins++;
@@ -2935,8 +3696,8 @@ export function createStreetScene({ canvas } = {}) {
           if (sm.dist < 5) continue;
           const side = j % 2 ? 1 : -1;
           const pE = sm.dn, pN = -sm.de;
-          const e = sm.e + pE * side * (half + 0.62);
-          const n = sm.n + pN * side * (half + 0.62);
+          const e = sm.e + pE * side * (half + 0.85);
+          const n = sm.n + pN * side * (half + 0.85);
           if (isOccupied(e, n) || nearRoad(e, n, ri, 0.45, true)) continue;
           const rotY = Math.atan2(sm.dn, sm.de) + Math.PI / 2;
           addUtilityPole(e, n, rotY);

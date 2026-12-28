@@ -129,6 +129,36 @@ const TEMPLATE = `
     </span>
   </div>
 
+  <aside class="minimap" id="minimap" aria-label="주변 지도와 길찾기">
+    <div class="minimap-head">
+      <span class="minimap-title" id="minimap-title">주변 지도</span>
+      <button class="minimap-toggle" id="minimap-toggle" type="button" aria-expanded="true" aria-controls="minimap-body" aria-label="미니맵 접기">
+        <span id="minimap-toggle-label">접기</span>
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m4 10 4-4 4 4" /></svg>
+      </button>
+    </div>
+    <div class="minimap-body" id="minimap-body">
+      <div class="minimap-canvas-wrap">
+        <canvas class="minimap-canvas" id="minimap-canvas" width="172" height="172" role="img" aria-label="현재 위치와 주변 도로·건물 미니맵"></canvas>
+        <span class="minimap-north" aria-hidden="true">
+          <svg viewBox="0 0 10 14" fill="currentColor" focusable="false"><path d="M5 1 9 12 5 9.8 1 12 5 1Z" /></svg>
+          <span>N</span>
+        </span>
+      </div>
+      <div class="minimap-info" aria-label="현재 길과 주변 안내">
+        <p class="minimap-place" id="minimap-place">장소를 고르세요</p>
+        <p class="minimap-line">
+          <span class="minimap-key">길</span>
+          <span class="minimap-value" id="minimap-road">도로 정보 없음</span>
+        </p>
+        <p class="minimap-line">
+          <span class="minimap-key">근처</span>
+          <span class="minimap-value" id="minimap-near">주변 정보 없음</span>
+        </p>
+      </div>
+    </div>
+  </aside>
+
   <div class="hint-bar" id="hint-bar" data-mode="walk" role="note" aria-label="조작 안내">
     <span class="hint-item" data-hint="walk"><kbd>WASD</kbd><span>이동</span></span>
     <span class="hint-item"><kbd>드래그</kbd><span id="hint-drag-label">둘러보기</span></span>
@@ -287,6 +317,354 @@ function mountRoot() {
   return root;
 }
 
+/* ------------------------------ minimap data ---------------------------- */
+
+const MINIMAP_VIEW_RADIUS_M = 140;
+const MINIMAP_STORAGE_KEY = 'ksw.minimap.collapsed';
+const MINIMAP_ROAD_SEARCH_M = 160;
+const MINIMAP_LABEL_SEARCH_M = 180;
+const MINIMAP_BUILDING_SEARCH_M = 120;
+const MINIMAP_RING_FOV = Math.PI / 6;
+
+const ROAD_TYPE_KO = {
+  motorway: '고속도로',
+  trunk: '간선 도로',
+  primary: '주요 도로',
+  secondary: '대로',
+  tertiary: '도로',
+  residential: '주거 도로',
+  living_street: '생활 도로',
+  service: '진입로',
+  pedestrian: '보행자 도로',
+  footway: '보행로',
+  path: '산책로',
+  steps: '계단',
+  cycleway: '자전거 도로',
+  unclassified: '도로',
+  track: '비포장길',
+};
+
+const POI_KIND_KO = {
+  cafe: '카페',
+  coffee: '카페',
+  restaurant: '음식점',
+  fast_food: '음식점',
+  bar: '술집',
+  pub: '술집',
+  bakery: '빵집',
+  convenience: '편의점',
+  supermarket: '마트',
+  shop: '가게',
+  hotel: '호텔',
+  motel: '모텔',
+  guest_house: '숙소',
+  attraction: '명소',
+  museum: '박물관',
+  gallery: '미술관',
+  theatre: '극장',
+  cinema: '영화관',
+  viewpoint: '전망대',
+  park: '공원',
+  garden: '정원',
+  place_of_worship: '종교 시설',
+  temple: '사찰',
+  church: '교회',
+  cathedral: '성당',
+  school: '학교',
+  university: '대학교',
+  college: '대학',
+  hospital: '병원',
+  clinic: '의원',
+  pharmacy: '약국',
+  bank: '은행',
+  post_office: '우체국',
+  police: '경찰서',
+  library: '도서관',
+  bus_station: '버스 정류장',
+  subway_entrance: '지하철역',
+  train_station: '기차역',
+  station: '역',
+  town: '동네',
+  neighbourhood: '동네',
+  suburb: '지역',
+  city: '도시',
+  district: '구역',
+  memorial: '기념비',
+  monument: '기념물',
+  playground: '놀이터',
+};
+
+const BUILDING_KIND_KO = {
+  apartments: '아파트',
+  house: '주택',
+  commercial: '상업 건물',
+  retail: '상가',
+  office: '오피스',
+  hotel: '호텔',
+  school: '학교',
+  hospital: '병원',
+  church: '교회',
+  industrial: '산업 시설',
+  roof: '부속 건물',
+  unknown: '건물',
+};
+
+function minimapNumber(value) {
+  if (value == null || value === '') return NaN;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function minimapClamp(value, min, max) {
+  return value < min ? min : value > max ? max : value;
+}
+
+function minimapLinePoints(points) {
+  const out = [];
+  if (!Array.isArray(points)) return out;
+  for (const point of points) {
+    if (!point || point.length < 2) continue;
+    const east = minimapNumber(point[0]);
+    const north = minimapNumber(point[1]);
+    if (!Number.isFinite(east) || !Number.isFinite(north)) continue;
+    out.push([east, north]);
+  }
+  return out;
+}
+
+function minimapRing(points, maxPoints = 12) {
+  const ring = minimapLinePoints(points);
+  if (ring.length > 1) {
+    const first = ring[0];
+    const last = ring[ring.length - 1];
+    if (Math.abs(first[0] - last[0]) < 1e-6 && Math.abs(first[1] - last[1]) < 1e-6) ring.pop();
+  }
+  if (ring.length < 3) return null;
+  if (ring.length <= maxPoints) return ring;
+  const step = Math.ceil(ring.length / maxPoints);
+  const simplified = [];
+  for (let i = 0; i < ring.length; i += step) simplified.push(ring[i]);
+  return simplified.length >= 3 ? simplified : ring.slice(0, 3);
+}
+
+function minimapBounds(points) {
+  let minE = Infinity;
+  let maxE = -Infinity;
+  let minN = Infinity;
+  let maxN = -Infinity;
+  for (const [e, n] of points) {
+    if (e < minE) minE = e;
+    if (e > maxE) maxE = e;
+    if (n < minN) minN = n;
+    if (n > maxN) maxN = n;
+  }
+  return { minE, maxE, minN, maxN };
+}
+
+function minimapRingArea(ring) {
+  let area = 0;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    area += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+  }
+  return Math.abs(area) * 0.5;
+}
+
+function prepareNavigatorWorld(world) {
+  if (!world || typeof world !== 'object') return null;
+
+  const roads = [];
+  const sourceRoads = Array.isArray(world.roads) ? world.roads : [];
+  sourceRoads.forEach((road, index) => {
+    if (!road) return;
+    const points = minimapLinePoints(road.points);
+    if (points.length < 2) return;
+    const bounds = minimapBounds(points);
+    roads.push({
+      key: index,
+      name: String(road.name ?? '').trim(),
+      type: String(road.type ?? '').trim().toLowerCase(),
+      width: minimapNumber(road.width) || 6,
+      points,
+      ...bounds,
+    });
+  });
+  // Draw wider roads last so major streets stay legible.
+  roads.sort((a, b) => a.width - b.width);
+
+  const buildings = [];
+  const sourceBuildings = Array.isArray(world.buildings) ? world.buildings : [];
+  sourceBuildings.forEach((building) => {
+    if (!building || !Array.isArray(building.outline)) return;
+    const ring = minimapRing(building.outline, 12);
+    if (!ring || minimapRingArea(ring) < 4) return;
+    let cx = 0;
+    let cy = 0;
+    for (const [e, n] of ring) {
+      cx += e;
+      cy += n;
+    }
+    cx /= ring.length;
+    cy /= ring.length;
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+    buildings.push({
+      ring,
+      cx,
+      cy,
+      kind: String(building.kind ?? '').trim().toLowerCase(),
+      ...minimapBounds(ring),
+    });
+  });
+
+  const labels = [];
+  const sourceLabels = Array.isArray(world.labels) ? world.labels : [];
+  sourceLabels.forEach((label) => {
+    if (!label) return;
+    const name = String(label.name ?? '').trim();
+    const x = minimapNumber(label.x);
+    const y = minimapNumber(label.y);
+    if (!name || !Number.isFinite(x) || !Number.isFinite(y)) return;
+    labels.push({
+      name,
+      kind: String(label.kind ?? '').trim().toLowerCase(),
+      x,
+      y,
+    });
+  });
+
+  const polygons = (list, maxPoints) => {
+    const out = [];
+    if (!Array.isArray(list)) return out;
+    for (const item of list) {
+      if (!item || !Array.isArray(item.outline)) continue;
+      const ring = minimapRing(item.outline, maxPoints);
+      if (!ring) continue;
+      out.push({ ring, ...minimapBounds(ring) });
+    }
+    return out;
+  };
+
+  const waterways = [];
+  if (Array.isArray(world.waterways)) {
+    for (const line of world.waterways) {
+      if (!line) continue;
+      const points = minimapLinePoints(line.points);
+      if (points.length < 2) continue;
+      waterways.push({
+        points,
+        width: minimapNumber(line.width) || 4,
+        ...minimapBounds(points),
+      });
+    }
+  }
+
+  return {
+    roads,
+    buildings,
+    labels,
+    parks: polygons(world.parks, 16),
+    water: polygons(world.water, 16),
+    waterways,
+  };
+}
+
+function minimapDistSqSegment(px, py, ax, ay, bx, by) {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq === 0) {
+    const dx = px - ax;
+    const dy = py - ay;
+    return dx * dx + dy * dy;
+  }
+  const t = minimapClamp(((px - ax) * vx + (py - ay) * vy) / lenSq, 0, 1);
+  const dx = px - (ax + t * vx);
+  const dy = py - (ay + t * vy);
+  return dx * dx + dy * dy;
+}
+
+function minimapBoxDistanceSq(east, north, box) {
+  const dx = east < box.minE ? box.minE - east : east > box.maxE ? east - box.maxE : 0;
+  const dy = north < box.minN ? box.minN - north : north > box.maxN ? north - box.maxN : 0;
+  return dx * dx + dy * dy;
+}
+
+function minimapDistanceText(meters) {
+  if (!Number.isFinite(meters)) return '';
+  if (meters < 1000) return `${Math.max(1, Math.round(meters))}m`;
+  return `${(meters / 1000).toFixed(1)}km`;
+}
+
+function findNearestNavigation(nav, east, north) {
+  if (!nav) return { road: null, roadNamed: null, label: null, building: null };
+  let routeRoad = null;
+  let namedRoad = null;
+  const roadLimitSq = MINIMAP_ROAD_SEARCH_M * MINIMAP_ROAD_SEARCH_M;
+  for (const road of nav.roads) {
+    const boxSq = minimapBoxDistanceSq(east, north, road);
+    if (boxSq > roadLimitSq) continue;
+    let bestSq = Infinity;
+    const pts = road.points;
+    for (let i = 1; i < pts.length; i++) {
+      const d = minimapDistSqSegment(east, north, pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]);
+      if (d < bestSq) bestSq = d;
+    }
+    if (bestSq > roadLimitSq) continue;
+    if (!routeRoad || bestSq < routeRoad.distSq) routeRoad = { road, distSq: bestSq };
+    if (road.name && (!namedRoad || bestSq < namedRoad.distSq)) {
+      namedRoad = { road, distSq: bestSq };
+    }
+  }
+
+  let label = null;
+  const labelLimitSq = MINIMAP_LABEL_SEARCH_M * MINIMAP_LABEL_SEARCH_M;
+  for (const item of nav.labels) {
+    const dx = item.x - east;
+    const dy = item.y - north;
+    const distSq = dx * dx + dy * dy;
+    if (distSq > labelLimitSq) continue;
+    if (!label || distSq < label.distSq) {
+      label = { name: item.name, kind: item.kind, x: item.x, y: item.y, distSq };
+    }
+  }
+
+  let building = null;
+  const buildingLimitSq = MINIMAP_BUILDING_SEARCH_M * MINIMAP_BUILDING_SEARCH_M;
+  for (const item of nav.buildings) {
+    const dx = item.cx - east;
+    const dy = item.cy - north;
+    const centroidSq = dx * dx + dy * dy;
+    const edgeSq = minimapBoxDistanceSq(east, north, item);
+    if (edgeSq > buildingLimitSq && centroidSq > buildingLimitSq) continue;
+    const score = Math.min(centroidSq, edgeSq);
+    if (!building || score < building.distSq) {
+      building = { kind: item.kind, distSq: score };
+    }
+  }
+
+  return { road: routeRoad, roadNamed: namedRoad, label, building };
+}
+
+function readMinimapCollapsed() {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(MINIMAP_STORAGE_KEY) === '1';
+    }
+  } catch {
+    // Storage can be blocked in private / sandboxed contexts; default open.
+  }
+  return false;
+}
+
+function writeMinimapCollapsed(collapsed) {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(MINIMAP_STORAGE_KEY, collapsed ? '1' : '0');
+    }
+  } catch {
+    // Ignore blocked storage.
+  }
+}
+
 export function initUI(options = {}) {
   const {
     landmarks = [],
@@ -342,6 +720,16 @@ export function initUI(options = {}) {
   const dragHintLabel = root.querySelector('#hint-drag-label');
   const toastEl = root.querySelector('#toast');
 
+  const minimap = root.querySelector('#minimap');
+  const minimapBody = root.querySelector('#minimap-body');
+  const minimapToggle = root.querySelector('#minimap-toggle');
+  const minimapToggleLabel = root.querySelector('#minimap-toggle-label');
+  const minimapCanvas = root.querySelector('#minimap-canvas');
+  const minimapPlaceEl = root.querySelector('#minimap-place');
+  const minimapRoadEl = root.querySelector('#minimap-road');
+  const minimapNearEl = root.querySelector('#minimap-near');
+  const minimapCtx = minimapCanvas ? minimapCanvas.getContext('2d') : null;
+
   const welcomeBackdrop = root.querySelector('#welcome-backdrop');
   const welcomeSheet = root.querySelector('#welcome-sheet');
   const welcomeClose = root.querySelector('#welcome-close');
@@ -359,6 +747,13 @@ export function initUI(options = {}) {
   let lastFocus = null;
   let pendingFocus = null;
   let toastTimer = 0;
+
+  let navigatorWorld = null;
+  let currentPlace = '';
+  let minimapCollapsed = false;
+  let minimapResizeTimer = 0;
+  const currentPose = { east: 0, north: 0, yaw: 0 };
+  const lastMinimapText = { place: null, road: null, near: null, aria: null };
 
   /* ------------------------------ focus -------------------------------- */
 
@@ -754,7 +1149,9 @@ export function initUI(options = {}) {
 
   function setCurrentPlace(text) {
     const value = text == null ? '' : String(text).trim();
+    currentPlace = value;
     placeChipName.textContent = value || '장소를 고르세요';
+    refreshMinimap();
   }
 
   errorRetry.addEventListener('click', () => {
@@ -762,6 +1159,361 @@ export function initUI(options = {}) {
     errorBox.hidden = true;
     if (typeof onRetry === 'function') onRetry();
   });
+
+  /* ------------------------------- minimap ------------------------------ */
+
+  function setMinimapLine(el, key, text, title) {
+    if (!el) return;
+    if (lastMinimapText[key] !== text) {
+      el.textContent = text;
+      lastMinimapText[key] = text;
+    }
+    const nextTitle = title || text;
+    if (el.title !== nextTitle) el.title = nextTitle;
+  }
+
+  function updateMinimapInfo(nearest) {
+    const placeText = currentPlace || '장소를 고르세요';
+    let roadText = '도로 정보 없음';
+    let nearText = '주변 정보 없음';
+
+    if (navigatorWorld) {
+      if (nearest.roadNamed) {
+        roadText = nearest.roadNamed.road.name;
+      } else if (nearest.road) {
+        roadText = ROAD_TYPE_KO[nearest.road.road.type] || '도로';
+      }
+
+      if (nearest.label) {
+        const kindKo = POI_KIND_KO[nearest.label.kind] || '';
+        const dist = minimapDistanceText(Math.sqrt(nearest.label.distSq));
+        nearText = `${nearest.label.name}${kindKo ? ` · ${kindKo}` : ''}${dist ? ` · ${dist}` : ''}`;
+      } else if (nearest.building) {
+        const kindKo = BUILDING_KIND_KO[nearest.building.kind] || BUILDING_KIND_KO.unknown;
+        const dist = minimapDistanceText(Math.sqrt(nearest.building.distSq));
+        nearText = `${kindKo}${dist ? ` · ${dist}` : ''}`;
+      }
+    }
+
+    setMinimapLine(minimapPlaceEl, 'place', placeText);
+    setMinimapLine(minimapRoadEl, 'road', roadText);
+    setMinimapLine(minimapNearEl, 'near', nearText);
+
+    if (minimapCanvas) {
+      const aria = `미니맵: ${placeText}. 현재 길 ${roadText}. 근처 ${nearText}. 북쪽이 위쪽.`;
+      if (lastMinimapText.aria !== aria) {
+        minimapCanvas.setAttribute('aria-label', aria);
+        lastMinimapText.aria = aria;
+      }
+    }
+  }
+
+  function drawMinimap(nearest) {
+    const ctx = minimapCtx;
+    const canvas = minimapCanvas;
+    if (!ctx || !canvas) return;
+
+    const rect = canvas.getBoundingClientRect();
+    let cssW = rect.width;
+    let cssH = rect.height;
+    if (!(cssW > 0 && cssH > 0)) {
+      cssW = cssH = isMobileLayout() ? 132 : 172;
+    }
+    const dpr = minimapClamp(
+      typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1,
+      1,
+      2,
+    );
+    const pxW = Math.max(1, Math.round(cssW * dpr));
+    const pxH = Math.max(1, Math.round(cssH * dpr));
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const size = Math.min(cssW, cssH);
+    const cx = cssW / 2;
+    const cy = cssH / 2;
+    const scale = size / (MINIMAP_VIEW_RADIUS_M * 2);
+    const east = currentPose.east;
+    const north = currentPose.north;
+    const yaw = currentPose.yaw;
+    const toX = (e) => cx + (e - east) * scale;
+    const toY = (n) => cy - (n - north) * scale;
+    const viewHalfW = cssW / 2 / scale;
+    const viewHalfH = cssH / 2 / scale;
+    const minE = east - viewHalfW;
+    const maxE = east + viewHalfW;
+    const minN = north - viewHalfH;
+    const maxN = north + viewHalfH;
+    const boxVisible = (box, pad = 6) =>
+      !(box.maxE < minE - pad || box.minE > maxE + pad || box.maxN < minN - pad || box.minN > maxN + pad);
+
+    // Warm paper base so the minimap matches the UI shell.
+    ctx.fillStyle = '#f6f1e5';
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    // Distance rings at 50m / 100m.
+    ctx.save();
+    ctx.strokeStyle = 'rgba(18, 33, 47, 0.07)';
+    ctx.lineWidth = 1;
+    for (const meters of [50, 100]) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, meters * scale, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    if (navigatorWorld) {
+      const traceRing = (ring) => {
+        ctx.moveTo(toX(ring[0][0]), toY(ring[0][1]));
+        for (let i = 1; i < ring.length; i++) ctx.lineTo(toX(ring[i][0]), toY(ring[i][1]));
+        ctx.closePath();
+      };
+
+      // Parks and water give quick neighbourhood orientation.
+      if (navigatorWorld.parks.length) {
+        ctx.beginPath();
+        let drew = false;
+        for (const park of navigatorWorld.parks) {
+          if (!boxVisible(park)) continue;
+          traceRing(park.ring);
+          drew = true;
+        }
+        if (drew) {
+          ctx.fillStyle = 'rgba(92, 138, 92, 0.17)';
+          ctx.fill();
+        }
+      }
+      if (navigatorWorld.water.length) {
+        ctx.beginPath();
+        let drew = false;
+        for (const area of navigatorWorld.water) {
+          if (!boxVisible(area)) continue;
+          traceRing(area.ring);
+          drew = true;
+        }
+        if (drew) {
+          ctx.fillStyle = 'rgba(86, 141, 190, 0.25)';
+          ctx.fill();
+        }
+      }
+      if (navigatorWorld.waterways.length) {
+        ctx.strokeStyle = 'rgba(86, 141, 190, 0.42)';
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        for (const line of navigatorWorld.waterways) {
+          if (!boxVisible(line)) continue;
+          ctx.lineWidth = Math.max(1, Math.min(4, line.width * scale));
+          ctx.beginPath();
+          ctx.moveTo(toX(line.points[0][0]), toY(line.points[0][1]));
+          for (let i = 1; i < line.points.length; i++) {
+            ctx.lineTo(toX(line.points[i][0]), toY(line.points[i][1]));
+          }
+          ctx.stroke();
+        }
+      }
+
+      // Building footprints (simplified rings), batched into one fill path.
+      if (navigatorWorld.buildings.length) {
+        ctx.beginPath();
+        let drew = false;
+        for (const building of navigatorWorld.buildings) {
+          if (!boxVisible(building, 2)) continue;
+          traceRing(building.ring);
+          drew = true;
+        }
+        if (drew) {
+          ctx.fillStyle = 'rgba(18, 33, 47, 0.15)';
+          ctx.fill();
+        }
+      }
+
+      // Road polylines; wider / named roads read stronger.
+      const majorTypes = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary']);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      const highlighted = nearest && (nearest.roadNamed ? nearest.roadNamed.road : nearest.road ? nearest.road.road : null);
+      for (const road of navigatorWorld.roads) {
+        if (!boxVisible(road, 8)) continue;
+        const major = majorTypes.has(road.type);
+        const widthPx = minimapClamp(road.width * scale * 1.05, 1.15, 4.6);
+        ctx.beginPath();
+        ctx.moveTo(toX(road.points[0][0]), toY(road.points[0][1]));
+        for (let i = 1; i < road.points.length; i++) {
+          ctx.lineTo(toX(road.points[i][0]), toY(road.points[i][1]));
+        }
+        if (road.name || major) ctx.strokeStyle = 'rgba(31, 78, 140, 0.34)';
+        else ctx.strokeStyle = 'rgba(18, 33, 47, 0.17)';
+        ctx.lineWidth = widthPx;
+        ctx.stroke();
+      }
+      if (highlighted && boxVisible(highlighted, 8)) {
+        const widthPx = minimapClamp(highlighted.width * scale * 1.05, 1.15, 4.6);
+        ctx.beginPath();
+        ctx.moveTo(toX(highlighted.points[0][0]), toY(highlighted.points[0][1]));
+        for (let i = 1; i < highlighted.points.length; i++) {
+          ctx.lineTo(toX(highlighted.points[i][0]), toY(highlighted.points[i][1]));
+        }
+        ctx.strokeStyle = 'rgba(217, 115, 44, 0.86)';
+        ctx.lineWidth = widthPx + 1.1;
+        ctx.stroke();
+      }
+
+      // POI dots; the nearest named place gets an orange marker.
+      ctx.fillStyle = 'rgba(31, 78, 140, 0.42)';
+      for (const label of navigatorWorld.labels) {
+        const x = toX(label.x);
+        const y = toY(label.y);
+        if (x < 0 || x > cssW || y < 0 || y > cssH) continue;
+        ctx.beginPath();
+        ctx.arc(x, y, 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (nearest && nearest.label) {
+        const x = toX(nearest.label.x);
+        const y = toY(nearest.label.y);
+        if (x >= 7 && x <= cssW - 7 && y >= 7 && y <= cssH - 7) {
+          ctx.beginPath();
+          ctx.arc(x, y, 4, 0, Math.PI * 2);
+          ctx.fillStyle = '#d9732c';
+          ctx.fill();
+          ctx.strokeStyle = '#fbf8f1';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Player: facing wedge (FOV) + arrow marker. North is always up.
+    const forwardX = -Math.sin(yaw);
+    const forwardY = -Math.cos(yaw);
+    const angle = Math.atan2(forwardY, forwardX);
+    const marker = Math.max(6.5, size * 0.058);
+    const wedgeRadius = Math.max(20, size * 0.17);
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(angle);
+    const wedge = ctx.createRadialGradient(0, 0, 2, 0, 0, wedgeRadius);
+    wedge.addColorStop(0, 'rgba(217, 115, 44, 0.34)');
+    wedge.addColorStop(1, 'rgba(217, 115, 44, 0.02)');
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, wedgeRadius, -MINIMAP_RING_FOV, MINIMAP_RING_FOV);
+    ctx.closePath();
+    ctx.fillStyle = wedge;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(0, 0, marker + 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(251, 248, 241, 0.84)';
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(marker * 1.45, 0);
+    ctx.lineTo(-marker * 0.85, marker * 0.78);
+    ctx.lineTo(-marker * 0.35, 0);
+    ctx.lineTo(-marker * 0.85, -marker * 0.78);
+    ctx.closePath();
+    ctx.fillStyle = '#1f4e8c';
+    ctx.fill();
+    ctx.strokeStyle = '#fbf8f1';
+    ctx.lineWidth = Math.max(1.4, marker * 0.2);
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.restore();
+
+    // 50m / 100m scale bar.
+    const barMeters = 100 * scale <= cssW * 0.42 ? 100 : 50;
+    const barLen = barMeters * scale;
+    const barX = 8;
+    const barY = cssH - 9;
+    ctx.strokeStyle = 'rgba(18, 33, 47, 0.55)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(barX, barY);
+    ctx.lineTo(barX + barLen, barY);
+    ctx.moveTo(barX, barY - 3);
+    ctx.lineTo(barX, barY + 3);
+    ctx.moveTo(barX + barLen, barY - 3);
+    ctx.lineTo(barX + barLen, barY + 3);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(18, 33, 47, 0.62)';
+    ctx.font = '600 8px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${barMeters}m`, barX + barLen + 4, barY);
+    ctx.textAlign = 'start';
+    ctx.textBaseline = 'alphabetic';
+  }
+
+  function refreshMinimap() {
+    const nearest = findNearestNavigation(navigatorWorld, currentPose.east, currentPose.north);
+    updateMinimapInfo(nearest);
+    if (minimapCollapsed || minimapBody.hidden) return;
+    drawMinimap(nearest);
+  }
+
+  function setMinimapWorld(world) {
+    navigatorWorld = prepareNavigatorWorld(world);
+    lastMinimapText.aria = null;
+    refreshMinimap();
+  }
+
+  function updatePose(next, force = false) {
+    if (!next || typeof next !== 'object') return;
+    let east = minimapNumber(next.east);
+    if (!Number.isFinite(east)) east = minimapNumber(next.x);
+    let north = minimapNumber(next.north);
+    if (!Number.isFinite(north)) {
+      const z = minimapNumber(next.z);
+      if (Number.isFinite(z)) north = -z;
+    }
+    const yawValue = minimapNumber(next.yaw);
+    if (!Number.isFinite(east) || !Number.isFinite(north)) return;
+    const yaw = Number.isFinite(yawValue) ? yawValue : currentPose.yaw;
+    const changed =
+      Math.abs(east - currentPose.east) > 0.01 ||
+      Math.abs(north - currentPose.north) > 0.01 ||
+      Math.abs(yaw - currentPose.yaw) > 0.001;
+    if (!changed && !force) return;
+    currentPose.east = east;
+    currentPose.north = north;
+    currentPose.yaw = yaw;
+    refreshMinimap();
+  }
+
+  function setMinimapCollapsed(collapsed, { persist = true } = {}) {
+    minimapCollapsed = Boolean(collapsed);
+    minimap.classList.toggle('is-collapsed', minimapCollapsed);
+    minimapBody.hidden = minimapCollapsed;
+    minimapToggle.setAttribute('aria-expanded', minimapCollapsed ? 'false' : 'true');
+    minimapToggle.setAttribute('aria-label', minimapCollapsed ? '미니맵 펼치기' : '미니맵 접기');
+    minimapToggleLabel.textContent = minimapCollapsed ? '펼치기' : '접기';
+    if (persist) writeMinimapCollapsed(minimapCollapsed);
+    if (!minimapCollapsed) refreshMinimap();
+  }
+
+  if (minimapToggle) {
+    minimapToggle.addEventListener('click', () => {
+      setMinimapCollapsed(!minimapCollapsed);
+    });
+  }
+
+  function handleMinimapResize() {
+    if (minimapCollapsed || minimapBody.hidden) return;
+    if (minimapResizeTimer) window.clearTimeout(minimapResizeTimer);
+    minimapResizeTimer = window.setTimeout(() => {
+      minimapResizeTimer = 0;
+      refreshMinimap();
+    }, 120);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', handleMinimapResize);
+  }
 
   /* ------------------------------ mobile sheet ------------------------- */
 
@@ -775,6 +1527,9 @@ export function initUI(options = {}) {
     root.classList.toggle('is-sheet-collapsed', sheetCollapsed);
     sheetToggle.setAttribute('aria-expanded', sheetCollapsed ? 'false' : 'true');
     sheetToggleLabel.textContent = sheetCollapsed ? '펼치기' : '접기';
+    // On mobile the minimap hides whenever the sheet is expanded; redraw when
+    // the sheet tucks away again so the map reflects the latest pose/size.
+    if (!sheetCollapsed) refreshMinimap();
   }
 
   sheetToggle.addEventListener('click', () => {
@@ -791,6 +1546,7 @@ export function initUI(options = {}) {
       panel,
       hintBar,
       placeChip,
+      minimap,
     ];
     for (const node of nodes) {
       if (!node) continue;
@@ -890,6 +1646,8 @@ export function initUI(options = {}) {
 
   renderLandmarks(landmarks);
   setMode('walk');
+  setMinimapCollapsed(readMinimapCollapsed(), { persist: false });
+  refreshMinimap();
   setSheetCollapsed(isMobileLayout());
   setActiveLandmark(null);
   showWelcome();
@@ -906,5 +1664,7 @@ export function initUI(options = {}) {
     showWelcome,
     hideWelcome,
     setCurrentPlace,
+    setMinimapWorld,
+    updatePose,
   };
 }
